@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { getDeckEligibleWidgets } from '../core/store';
 import type { HologramWidget, LayoutMode, SceneState, StyleConfig, TelemetrySnapshot } from '../core/types';
+import { Hand3DOccluder, type OccluderLandmark } from './hand3DOccluder';
 import { createShockwaveMaterial } from './shaders/holoShader';
 import { STYLE_PRESETS } from './styles';
 import { ArcCoreWidget } from './widgets/arcCoreWidget';
@@ -144,7 +145,7 @@ function buildCornerHandles(
     color: style.secondaryHex,
     transparent: true,
     opacity: 0.96,
-    depthTest: false,
+    depthTest: true,
   });
   const ringGeo = new THREE.RingGeometry(0.013, 0.0175, 16);
   const ringMat = new THREE.MeshBasicMaterial({
@@ -152,7 +153,7 @@ function buildCornerHandles(
     transparent: true,
     opacity: 0.85,
     side: THREE.DoubleSide,
-    depthTest: false,
+    depthTest: true,
   });
   // Generous invisible touch hit sphere so thumbs on mobile grab corners reliably.
   const hitGeo = new THREE.SphereGeometry(0.044, 8, 6);
@@ -201,6 +202,8 @@ export class HoloScene {
   private tetherGeo: THREE.BufferGeometry;
   private tetherPts: Float32Array = new Float32Array(0);
   private orbCore: OrbCore;
+  private handOccluder: Hand3DOccluder;
+  private lastElapsedSec = 0;
 
   private lockPulseMesh: THREE.Mesh;
   private lockPulseMat: THREE.MeshBasicMaterial;
@@ -217,6 +220,7 @@ export class HoloScene {
   private localPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   private tmpHit = new THREE.Vector3();
   private tmpProj = new THREE.Vector3();
+  private tmpCamWorld = new THREE.Vector3();
   private tmpOrbCenter = new THREE.Vector3();
 
   private currentStyle: StyleConfig = STYLE_PRESETS['bpad-glass'];
@@ -254,6 +258,9 @@ export class HoloScene {
 
     this.tableRoot.matrixAutoUpdate = true;
     this.scene.add(this.tableRoot);
+
+    this.handOccluder = new Hand3DOccluder(this.currentStyle);
+    this.scene.add(this.handOccluder.group);
 
     this.tableRoot.add(this.tetherLayer);
     this.tableRoot.add(this.widgetLayer);
@@ -359,6 +366,36 @@ export class HoloScene {
     if (this.orbMode) {
       this.orbCore.triggerShockwave('pulse');
     }
+  }
+
+  updateHandOcclusion(
+    landmarks: ReadonlyArray<ReadonlyArray<OccluderLandmark>>,
+    depthsM: ReadonlyArray<number>,
+    camera: THREE.Camera,
+  ): void {
+    this.handOccluder.update(landmarks, depthsM, camera, this.getEffectiveStyle(), this.lastElapsedSec);
+  }
+
+  clearHandOcclusion(): void {
+    this.handOccluder.clear();
+  }
+
+  getWidgetDepthM(widgetId: string, camera: THREE.Camera): number | null {
+    if (!this.tableRoot.visible) return null;
+    this.tableRoot.updateMatrixWorld(true);
+    const pickCam = resolvePickCamera(camera);
+    pickCam.getWorldPosition(this.tmpCamWorld);
+
+    if (widgetId === ORB_WIDGET_ID) {
+      if (!this.orbCore.group.visible) return null;
+      this.orbCore.group.getWorldPosition(this.tmpProj);
+      return this.tmpCamWorld.distanceTo(this.tmpProj);
+    }
+
+    const entry = this.slots.get(widgetId);
+    if (!entry || !entry.slot.visible || !entry.visibleTarget) return null;
+    entry.slot.getWorldPosition(this.tmpProj);
+    return this.tmpCamWorld.distanceTo(this.tmpProj);
   }
 
   getWidgetScreenCenter(widgetId: string, camera: THREE.Camera): { x: number; y: number } | null {
@@ -767,6 +804,7 @@ export class HoloScene {
 
     this.flickFlash = Math.max(0, this.flickFlash - dt * 3.0);
     this.orbTransitionElapsed += dt;
+    this.lastElapsedSec = elapsedSec;
 
     // Smoothly ramp singularity orb visibility.
     const orbVisTarget = this.orbMode ? 1.0 : 0.0;
@@ -939,6 +977,7 @@ export class HoloScene {
     }
     this.slots.clear();
     this.orbCore.dispose();
+    this.handOccluder.dispose();
     this.tetherGeo.dispose();
     this.tetherMat.dispose();
     this.lockPulseMesh.geometry.dispose();
