@@ -7,7 +7,7 @@ export type TrackingState =
   | 'WORLD_EXPANDED'
   | 'INERTIAL_FALLBACK';
 
-export type StylePresetId = 'jarvis' | 'bpad-glass' | 'arc-blue' | 'crimson' | 'stealth';
+export type StylePresetId = 'bpad-glass' | 'jarvis' | 'cyberpunk' | 'arc-blue' | 'crimson' | 'stealth';
 
 export type LayoutMode = 'table' | 'deck';
 
@@ -81,6 +81,8 @@ export interface SceneState {
   layoutMode: LayoutMode;
   /** Active card index within deck-eligible widgets when layoutMode === 'deck'. */
   deckIndex: number;
+  /** Collapses all widgets radially into the central hovering singularity orb. */
+  orbMode: boolean;
   widgets: HologramWidget[];
   selectedWidgetId: string | null;
   emitterBrightnessHint: number;
@@ -97,6 +99,7 @@ export type SyncMessage =
   | { type: 'SET_POWERED'; powered: boolean }
   | { type: 'SET_LAYOUT_MODE'; mode: LayoutMode }
   | { type: 'SET_DECK_INDEX'; index: number }
+  | { type: 'SET_ORB_MODE'; orbMode: boolean }
   | { type: 'UPSERT_WIDGET'; widget: HologramWidget }
   | { type: 'REMOVE_WIDGET'; id: string }
   | { type: 'SELECT_WIDGET'; id: string | null }

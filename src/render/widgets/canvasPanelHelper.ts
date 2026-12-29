@@ -18,9 +18,8 @@ export interface HoloPanelBundle {
 }
 
 /**
- * Single-pass frosted glass panel helper (replaces the old 2-plane dark-back + additive stack).
- * Halves draw calls per panel, fixes 360° back-face alpha sorting, adds anisotropic emitter
- * light streaks + rounded bevel glow, and drives horizontal boot/power-off wipes via uReveal.
+ * Single-pass frosted glass panel helper with anisotropic emitter streaks,
+ * sleek double-hairline bevel glow, and horizontal boot/power-off filament wipes.
  */
 export function createHoloPanel(
   widthM: number,
@@ -46,12 +45,12 @@ export function createHoloPanel(
   const glassMat = createGlassPanelMaterial({
     texture,
     aspect: widthM / Math.max(0.01, heightM),
-    primaryHex: initialStyle?.primaryHex ?? '#b8e8ff',
+    primaryHex: initialStyle?.primaryHex ?? '#c4edff',
     secondaryHex: initialStyle?.secondaryHex ?? '#f5a524',
-    glassTintHex: initialStyle?.glassTintHex ?? '#0f1d2e',
-    glassOpacity: initialStyle?.glassOpacity ?? 0.56,
-    streakStrength: initialStyle?.streakStrength ?? 0.85,
-    glow: initialStyle?.glowIntensity ?? 1.08,
+    glassTintHex: initialStyle?.glassTintHex ?? '#091422',
+    glassOpacity: initialStyle?.glassOpacity ?? 0.62,
+    streakStrength: initialStyle?.streakStrength ?? 0.72,
+    glow: initialStyle?.glowIntensity ?? 1.02,
   });
 
   const screenMesh = new THREE.Mesh(screenGeo, glassMat);
@@ -59,10 +58,10 @@ export function createHoloPanel(
   screenMesh.renderOrder = 2;
   group.add(screenMesh);
 
-  // Subtle selection highlight brackets (visible only when tapped/selected).
-  const sw = widthM * 0.535;
-  const sh = heightM * 0.55;
-  const tk = Math.min(widthM, heightM) * 0.16;
+  // Precision corner selection brackets (visible only when tapped/selected).
+  const sw = widthM * 0.525;
+  const sh = heightM * 0.54;
+  const tk = Math.min(widthM, heightM) * 0.14;
   const selPts = [
     new THREE.Vector3(-sw, -sh, 0.002), new THREE.Vector3(-sw + tk, -sh, 0.002),
     new THREE.Vector3(-sw, -sh, 0.002), new THREE.Vector3(-sw, -sh + tk, 0.002),
@@ -77,7 +76,7 @@ export function createHoloPanel(
   const selMat = new THREE.LineBasicMaterial({
     color: initialStyle?.secondaryHex ?? '#f5a524',
     transparent: true,
-    opacity: 0.95,
+    opacity: 0.92,
     blending: THREE.AdditiveBlending,
   });
   const selectRing = new THREE.LineSegments(selGeo, selMat);
@@ -144,10 +143,9 @@ function roundRectPath(
 }
 
 /**
- * Crisp Swiss-aerospace card chrome matching the Holo B-Pad reference:
- * index pill ("01 //"), glowing surgical-amber badge ("CHRONO"), subtle corner ticks,
- * and clean corner micro-metadata. Drawn cleanly on transparent canvas so the GLSL
- * frosted glass sheet shows through smoothly underneath.
+ * Refined Swiss-aerospace / editorial cyberpunk card chrome drawn onto the transparent UI canvas:
+ * crisp 1.2px hairline frame, clean precision L-bracket corners, tight index pill ("01 //"),
+ * restrained badge frame, and minimal right-side live status indicator.
  */
 export function drawPanelBackdrop(
   ctx: CanvasRenderingContext2D,
@@ -160,75 +158,87 @@ export function drawPanelBackdrop(
 ): void {
   ctx.clearRect(0, 0, w, h);
 
-  // Inner technical hairline border with corner notches (outer glass bevel is rendered by GLSL).
-  ctx.strokeStyle = `${style.primaryHex}44`;
-  ctx.lineWidth = 1.5;
-  roundRectPath(ctx, 22, 22, w - 44, h - 44, 24);
-  ctx.stroke();
-
-  // Crisp corner registration ticks.
+  // Clean ultra-thin inner hairline frame matching sleeker GLSL corner radius.
   const pad = 22;
-  const tick = 16;
-  ctx.strokeStyle = `${style.accentHex}b0`;
-  ctx.lineWidth = 2.5;
-  ctx.beginPath();
-  ctx.moveTo(pad, pad + 34); ctx.lineTo(pad, pad + 18); ctx.lineTo(pad + 18, pad);
-  ctx.moveTo(w - pad - 18, pad); ctx.lineTo(w - pad, pad + 18); ctx.lineTo(w - pad, pad + 34);
-  ctx.moveTo(w - pad, h - pad - tick - 12); ctx.lineTo(w - pad, h - pad - 12); ctx.lineTo(w - pad - 16, h - pad);
-  ctx.moveTo(pad + 16, h - pad); ctx.lineTo(pad, h - pad - 12); ctx.lineTo(pad, h - pad - tick - 12);
+  ctx.strokeStyle = `${style.primaryHex}33`;
+  ctx.lineWidth = 1.25;
+  roundRectPath(ctx, pad, pad, w - pad * 2, h - pad * 2, 18);
   ctx.stroke();
 
-  // Top-left index + "//" label.
-  const headerY = 60;
+  // Crisp precision L-bracket registration ticks at the 4 corners.
+  const tick = 14;
+  ctx.strokeStyle = `${style.accentHex}b8`;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(pad, pad + tick); ctx.lineTo(pad, pad + 6); ctx.quadraticCurveTo(pad, pad, pad + 6, pad); ctx.lineTo(pad + tick, pad);
+  ctx.moveTo(w - pad - tick, pad); ctx.lineTo(w - pad - 6, pad); ctx.quadraticCurveTo(w - pad, pad, w - pad, pad + 6); ctx.lineTo(w - pad, pad + tick);
+  ctx.moveTo(w - pad, h - pad - tick); ctx.lineTo(w - pad, h - pad - 6); ctx.quadraticCurveTo(w - pad, h - pad, w - pad - 6, h - pad); ctx.lineTo(w - pad - tick, h - pad);
+  ctx.moveTo(pad + tick, h - pad); ctx.lineTo(pad + 6, h - pad); ctx.quadraticCurveTo(pad, h - pad, pad, h - pad - 6); ctx.lineTo(pad, h - pad - tick);
+  ctx.stroke();
+
+  // Top-left index tag ("01 //").
+  const headerY = 58;
   ctx.textBaseline = 'middle';
   ctx.textAlign = 'left';
-  ctx.font = '600 22px "JetBrains Mono", monospace';
-  ctx.fillStyle = `${style.accentHex}ee`;
+  ctx.font = '600 18px "JetBrains Mono", monospace';
+  ctx.fillStyle = `${style.accentHex}d8`;
   const prefix = `${indexTag} // `;
   ctx.fillText(prefix, 48, headerY);
   const prefixW = ctx.measureText(prefix).width;
 
-  // Signature amber rounded pill badge for active card title.
+  // Sleek low-profile title badge with crisp border and restrained tint.
   const badgeText = title.toUpperCase();
-  ctx.font = '700 21px "Rajdhani", system-ui, sans-serif';
-  const badgeW = Math.min(280, ctx.measureText(badgeText).width + 26);
+  ctx.font = '700 18px "Space Grotesk", "Rajdhani", system-ui, sans-serif';
+  const badgeW = Math.min(280, ctx.measureText(badgeText).width + 24);
   const badgeX = 48 + prefixW + 2;
-  const badgeY = headerY - 16;
-  const badgeH = 32;
+  const badgeY = headerY - 14;
+  const badgeH = 28;
 
   ctx.save();
-  ctx.fillStyle = `${style.secondaryHex}30`;
-  roundRectPath(ctx, badgeX, badgeY, badgeW, badgeH, 6);
+  ctx.fillStyle = `${style.secondaryHex}22`;
+  roundRectPath(ctx, badgeX, badgeY, badgeW, badgeH, 4);
   ctx.fill();
-  ctx.strokeStyle = `${style.secondaryHex}ee`;
-  ctx.lineWidth = 2;
+  ctx.strokeStyle = `${style.secondaryHex}cc`;
+  ctx.lineWidth = 1.5;
   ctx.stroke();
 
   ctx.fillStyle = style.secondaryHex;
-  ctx.fillText(badgeText, badgeX + 13, headerY + 1);
+  ctx.fillText(badgeText, badgeX + 12, headerY + 0.5);
   ctx.restore();
 
-  // Thin horizontal header underline.
-  ctx.strokeStyle = `${style.primaryHex}38`;
-  ctx.lineWidth = 1.5;
+  // Clean hairline rule with precision end-cap ticks.
+  const ruleY = 86;
+  ctx.strokeStyle = `${style.primaryHex}2c`;
+  ctx.lineWidth = 1;
   ctx.beginPath();
-  ctx.moveTo(48, 88);
-  ctx.lineTo(w - 48, 88);
+  ctx.moveTo(48, ruleY);
+  ctx.lineTo(w - 48, ruleY);
   ctx.stroke();
 
-  // Right-side restrained monospace micro-metadata.
+  ctx.strokeStyle = `${style.accentHex}a0`;
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.moveTo(48, ruleY);
+  ctx.lineTo(66, ruleY);
+  ctx.moveTo(w - 60, ruleY);
+  ctx.lineTo(w - 48, ruleY);
+  ctx.stroke();
+
+  // Right-side restrained metadata + crisp live status pip.
   if (subtitle) {
-    ctx.fillStyle = `${style.accentHex}99`;
-    ctx.font = '500 13px "JetBrains Mono", monospace';
-    ctx.textAlign = 'right';
-    ctx.fillText(subtitle.toUpperCase(), w - 48, headerY - 8);
-    ctx.fillStyle = `${style.primaryHex}88`;
+    ctx.fillStyle = `${style.accentHex}88`;
     ctx.font = '500 12px "JetBrains Mono", monospace';
-    ctx.fillText('OPTIC // LIVE', w - 48, headerY + 12);
+    ctx.textAlign = 'right';
+    ctx.fillText(subtitle.toUpperCase(), w - 62, headerY);
+
+    ctx.fillStyle = style.primaryHex;
+    ctx.beginPath();
+    ctx.arc(w - 51, headerY, 3, 0, Math.PI * 2);
+    ctx.fill();
   }
 }
 
-/** Simple deterministic character-decode effect matching the boot settle in the reference video. */
+/** Deterministic character-decode effect matching the boot settle transition. */
 const SCRAMBLE_GLYPHS = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789';
 export function scrambleLabel(target: string, progress: number): string {
   if (progress >= 0.99) return target;

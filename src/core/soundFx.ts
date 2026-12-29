@@ -1,6 +1,18 @@
 const SFX_STORAGE_KEY = 'smart-e-sfx-enabled-v1';
 
-export type SfxEvent = 'boot' | 'shutdown' | 'flick' | 'deploy' | 'recall' | 'lock' | 'ready' | 'tap' | 'tick';
+export type SfxEvent =
+  | 'boot'
+  | 'shutdown'
+  | 'flick'
+  | 'deploy'
+  | 'recall'
+  | 'lock'
+  | 'ready'
+  | 'tap'
+  | 'tick'
+  | 'converge'
+  | 'diverge'
+  | 'snap';
 
 export function haptic(ms = 12): void {
   if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
@@ -119,6 +131,29 @@ class HoloSoundFx {
       }
       case 'tick': {
         this.tone(ctx, now, 1200, 820, 0.035, 'triangle', 0.03);
+        break;
+      }
+      case 'converge': {
+        // Silky gravitational implosion sweep collapsing into the central singularity orb.
+        this.noiseBurst(ctx, now, 0.24, 2600, 0.038);
+        this.tone(ctx, now, 960, 190, 0.28, 'sine', 0.065);
+        this.tone(ctx, now + 0.03, 640, 120, 0.26, 'triangle', 0.048);
+        this.tone(ctx, now + 0.21, 165, 78, 0.14, 'sine', 0.085);
+        break;
+      }
+      case 'diverge': {
+        // Crystalline radial bloom outward with crisp harmonic shimmer.
+        this.noiseBurst(ctx, now, 0.16, 3600, 0.035);
+        this.tone(ctx, now, 220, 660, 0.2, 'triangle', 0.055);
+        this.tone(ctx, now + 0.035, 440, 880, 0.26, 'sine', 0.055);
+        this.tone(ctx, now + 0.07, 659, 1318, 0.28, 'sine', 0.038);
+        break;
+      }
+      case 'snap': {
+        // Ultra-crisp tactile finger-snap optic acknowledgement.
+        this.noiseBurst(ctx, now, 0.028, 3200, 0.068);
+        this.tone(ctx, now, 1680, 640, 0.042, 'triangle', 0.045);
+        this.tone(ctx, now + 0.018, 1240, 1860, 0.055, 'sine', 0.032);
         break;
       }
     }

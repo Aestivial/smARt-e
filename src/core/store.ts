@@ -14,7 +14,7 @@ const MAX_WIDGETS = 32;
 const MAX_TEXT_LEN = 280;
 const MAX_LABEL_LEN = 48;
 
-const VALID_STYLES = new Set<StylePresetId>(['jarvis', 'bpad-glass', 'arc-blue', 'crimson', 'stealth']);
+const VALID_STYLES = new Set<StylePresetId>(['bpad-glass', 'jarvis', 'cyberpunk', 'arc-blue', 'crimson', 'stealth']);
 const VALID_LAYOUTS = new Set<LayoutMode>(['table', 'deck']);
 const VALID_TYPES = new Set<WidgetType>([
   'arc-core',
@@ -117,6 +117,7 @@ export function createDefaultState(): SceneState {
     powered: true,
     layoutMode: 'table',
     deckIndex: 0,
+    orbMode: false,
     widgets: createDefaultWidgets(),
     selectedWidgetId: null,
     emitterBrightnessHint: 65,
@@ -299,6 +300,7 @@ export function sanitizeSceneState(raw: unknown): SceneState | null {
         ? (s.layoutMode as LayoutMode)
         : 'table',
     deckIndex: Math.floor(finiteClamp(s.deckIndex, 0, 0, MAX_WIDGETS - 1)),
+    orbMode: typeof s.orbMode === 'boolean' ? s.orbMode : false,
     widgets: widgets.length > 0 ? widgets : createDefaultWidgets(),
     selectedWidgetId,
     emitterBrightnessHint: finiteClamp(s.emitterBrightnessHint, 65, 20, 100),
@@ -347,6 +349,8 @@ export function sanitizeSyncMessage(raw: unknown): SyncMessage | null {
       return typeof m.index === 'number' && Number.isFinite(m.index)
         ? { type: 'SET_DECK_INDEX', index: Math.floor(clamp(m.index, 0, MAX_WIDGETS - 1)) }
         : null;
+    case 'SET_ORB_MODE':
+      return typeof m.orbMode === 'boolean' ? { type: 'SET_ORB_MODE', orbMode: m.orbMode } : null;
     case 'UPSERT_WIDGET': {
       const widget = sanitizeWidget(m.widget);
       return widget ? { type: 'UPSERT_WIDGET', widget } : null;
@@ -402,6 +406,8 @@ export function applySyncMessage(state: SceneState, msg: SyncMessage): SceneStat
       return { ...state, layoutMode: msg.mode };
     case 'SET_DECK_INDEX':
       return { ...state, deckIndex: Math.floor(clamp(msg.index, 0, MAX_WIDGETS - 1)) };
+    case 'SET_ORB_MODE':
+      return { ...state, orbMode: msg.orbMode };
     case 'UPSERT_WIDGET': {
       const idx = state.widgets.findIndex((w) => w.id === msg.widget.id);
       if (idx < 0 && state.widgets.length >= MAX_WIDGETS) return state;
@@ -552,6 +558,14 @@ export class HoloStore {
     }
     const wrapped = ((Math.floor(index) % eligible.length) + eligible.length) % eligible.length;
     this.dispatch({ type: 'SET_DECK_INDEX', index: wrapped });
+  }
+
+  setOrbMode(orbMode: boolean): void {
+    this.dispatch({ type: 'SET_ORB_MODE', orbMode });
+  }
+
+  toggleOrbMode(): void {
+    this.setOrbMode(!this.state.orbMode);
   }
 
   cycleDeck(delta: number): void {

@@ -1,15 +1,22 @@
 import * as THREE from 'three';
 import { getDeckEligibleWidgets } from '../core/store';
 import type { HologramWidget, LayoutMode, SceneState, StyleConfig, TelemetrySnapshot } from '../core/types';
+import { createShockwaveMaterial } from './shaders/holoShader';
 import { STYLE_PRESETS } from './styles';
 import { ArcCoreWidget } from './widgets/arcCoreWidget';
 import { BlueprintWidget } from './widgets/blueprintWidget';
 import { ClockWidget } from './widgets/clockWidget';
 import { GlobeWidget } from './widgets/globeWidget';
 import { NoteWidget } from './widgets/noteWidget';
+import { ORB_CENTER_Y, ORB_WIDGET_ID, OrbCore } from './widgets/orbCore';
 import { RadarGridWidget } from './widgets/radarGridWidget';
 import { TelemetryWidget } from './widgets/telemetryWidget';
 import type { WidgetInstance } from './widgets/widgetTypes';
+
+export { ORB_WIDGET_ID };
+
+const TETHER_CURVE_SEGS = 8;
+const SWIRL_TOTAL_RAD = 2.45;
 
 function createWidgetInstance(widget: HologramWidget, style: StyleConfig): WidgetInstance {
   switch (widget.type) {
@@ -46,6 +53,13 @@ function getHandleExtents(type: HologramWidget['type']): [number, number] {
     default:
       return [0.1, 0.1];
   }
+}
+
+function easeOutBack(t: number): number {
+  const c1 = 1.45;
+  const c3 = c1 + 1;
+  const x = t - 1;
+  return 1 + c3 * x * x * x + c1 * x * x;
 }
 
 /**
@@ -91,6 +105,9 @@ interface WidgetSlot {
   handlesGroup: THREE.Group;
   handleDisposables: Array<{ dispose: () => void }>;
   handleMat: THREE.MeshBasicMaterial;
+  openPos: THREE.Vector3;
+  openRotY: number;
+  openScale: number;
   targetPos: THREE.Vector3;
   targetRotY: number;
   targetScale: number;
@@ -99,6 +116,9 @@ interface WidgetSlot {
   widgetType: HologramWidget['type'];
   popTimer: number;
   localFlash: number;
+  convergeP: number;
+  convergeDelayIdx: number;
+  divergeDelayIdx: number;
 }
 
 function buildCornerHandles(
@@ -119,14 +139,14 @@ function buildCornerHandles(
   const [hx, hy] = getHandleExtents(type);
   const disposables: Array<{ dispose: () => void }> = [];
 
-  const dotGeo = new THREE.SphereGeometry(0.011, 10, 8);
+  const dotGeo = new THREE.SphereGeometry(0.01, 10, 8);
   const mat = new THREE.MeshBasicMaterial({
     color: style.secondaryHex,
     transparent: true,
     opacity: 0.96,
     depthTest: false,
   });
-  const ringGeo = new THREE.RingGeometry(0.014, 0.019, 16);
+  const ringGeo = new THREE.RingGeometry(0.013, 0.0175, 16);
   const ringMat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
     transparent: true,
@@ -180,9 +200,15 @@ export class HoloScene {
   private tetherMat: THREE.LineBasicMaterial;
   private tetherGeo: THREE.BufferGeometry;
   private tetherPts: Float32Array = new Float32Array(0);
+  private orbCore: OrbCore;
+
   private lockPulseMesh: THREE.Mesh;
   private lockPulseMat: THREE.MeshBasicMaterial;
   private lockPulseProgress = 1.0;
+
+  private themeWaveMesh: THREE.Mesh;
+  private themeWaveMat: THREE.ShaderMaterial;
+  private themeWaveProgress = 1.0;
 
   private raycaster = new THREE.Raycaster();
   private ndc = new THREE.Vector2();
@@ -191,12 +217,18 @@ export class HoloScene {
   private localPlane = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
   private tmpHit = new THREE.Vector3();
   private tmpProj = new THREE.Vector3();
+  private tmpOrbCenter = new THREE.Vector3();
 
   private currentStyle: StyleConfig = STYLE_PRESETS['bpad-glass'];
   private ultraBloomBoost = false;
   private powered = true;
+  private orbMode = false;
+  private orbInitialized = false;
+  private orbVisibility = 0.0;
+  private orbTransitionElapsed = 10.0;
   private layoutMode: LayoutMode = 'table';
   private lastDeckIndex = 0;
+  private tableScale = 1.0;
   private reveal = 1.0;
   private flickFlash = 0.0;
   private batteryPct: number | null = null;
@@ -226,6 +258,9 @@ export class HoloScene {
     this.tableRoot.add(this.tetherLayer);
     this.tableRoot.add(this.widgetLayer);
 
+    this.orbCore = new OrbCore(this.currentStyle);
+    this.tableRoot.add(this.orbCore.group);
+
     this.tetherGeo = new THREE.BufferGeometry();
     this.tetherMat = new THREE.LineBasicMaterial({
       color: this.currentStyle.primaryHex,
@@ -238,8 +273,8 @@ export class HoloScene {
     tethers.renderOrder = 1;
     this.tetherLayer.add(tethers);
 
-    // Expanding tabletop confirmation pulse played when the user clicks Lock & Proceed.
-    const pulseGeo = new THREE.RingGeometry(0.92, 1.0, 56);
+    // Expanding tabletop confirmation pulse played when the user locks anchor.
+    const pulseGeo = new THREE.RingGeometry(0.94, 1.0, 56);
     pulseGeo.rotateX(-Math.PI / 2);
     this.lockPulseMat = new THREE.MeshBasicMaterial({
       color: 0x2eff9a,
@@ -254,6 +289,16 @@ export class HoloScene {
     this.lockPulseMesh.visible = false;
     this.lockPulseMesh.renderOrder = 8;
     this.tableRoot.add(this.lockPulseMesh);
+
+    // Subtle razor-thin theme transition shockwave ring sweeping across the tabletop.
+    const waveGeo = new THREE.PlaneGeometry(1.0, 1.0);
+    waveGeo.rotateX(-Math.PI / 2);
+    this.themeWaveMat = createShockwaveMaterial(this.currentStyle.primaryHex, this.currentStyle.secondaryHex);
+    this.themeWaveMesh = new THREE.Mesh(waveGeo, this.themeWaveMat);
+    this.themeWaveMesh.position.y = 0.008;
+    this.themeWaveMesh.visible = false;
+    this.themeWaveMesh.renderOrder = 8;
+    this.tableRoot.add(this.themeWaveMesh);
 
     this.probeBattery();
   }
@@ -275,6 +320,22 @@ export class HoloScene {
       .catch(() => undefined);
   }
 
+  private recomputeStaggerIndices(): void {
+    const list = Array.from(this.slots.values());
+    // Sort by radial distance from center so outer widgets pull in first on converge,
+    // and inner widgets bloom out first on diverge.
+    list.sort((a, b) => {
+      const da = Math.hypot(a.targetPos.x, a.targetPos.z);
+      const db = Math.hypot(b.targetPos.x, b.targetPos.z);
+      return db - da;
+    });
+    const maxIdx = Math.max(0, list.length - 1);
+    for (let i = 0; i < list.length; i++) {
+      list[i].convergeDelayIdx = Math.min(7, i);
+      list[i].divergeDelayIdx = Math.min(7, maxIdx - i);
+    }
+  }
+
   triggerTapFeedback(widgetId: string): void {
     const entry = this.slots.get(widgetId);
     if (!entry) return;
@@ -288,7 +349,30 @@ export class HoloScene {
     this.flickFlash = 0.75;
   }
 
+  triggerThemeWave(): void {
+    const effStyle = this.getEffectiveStyle();
+    this.themeWaveMat.uniforms.uPrimaryColor.value.set(effStyle.primaryHex);
+    this.themeWaveMat.uniforms.uSecondaryColor.value.set(effStyle.secondaryHex);
+    this.themeWaveProgress = 0;
+    this.themeWaveMesh.visible = true;
+    this.flickFlash = Math.max(this.flickFlash, 0.36);
+    if (this.orbMode) {
+      this.orbCore.triggerShockwave('pulse');
+    }
+  }
+
   getWidgetScreenCenter(widgetId: string, camera: THREE.Camera): { x: number; y: number } | null {
+    if (widgetId === ORB_WIDGET_ID) {
+      const rect = this.renderer.domElement.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) return null;
+      this.tableRoot.updateMatrixWorld(true);
+      this.orbCore.group.getWorldPosition(this.tmpProj);
+      this.tmpProj.project(resolvePickCamera(camera));
+      return {
+        x: rect.left + (this.tmpProj.x * 0.5 + 0.5) * rect.width,
+        y: rect.top + (-this.tmpProj.y * 0.5 + 0.5) * rect.height,
+      };
+    }
     const entry = this.slots.get(widgetId);
     if (!entry) return null;
     const rect = this.renderer.domElement.getBoundingClientRect();
@@ -308,9 +392,9 @@ export class HoloScene {
     if (!this.ultraBloomBoost) return this.currentStyle;
     return {
       ...this.currentStyle,
-      glowIntensity: this.currentStyle.glowIntensity * 1.38,
-      streakStrength: Math.min(1.0, this.currentStyle.streakStrength * 1.25),
-      gridOpacity: Math.min(0.8, this.currentStyle.gridOpacity * 1.25),
+      glowIntensity: this.currentStyle.glowIntensity * 1.32,
+      streakStrength: Math.min(1.0, this.currentStyle.streakStrength * 1.22),
+      gridOpacity: Math.min(0.75, this.currentStyle.gridOpacity * 1.22),
     };
   }
 
@@ -323,28 +407,43 @@ export class HoloScene {
     if (state.powered !== this.powered) {
       this.powered = state.powered;
     }
+
+    const orbChanged = this.orbInitialized && state.orbMode !== this.orbMode;
+    this.orbMode = state.orbMode;
+    if (!this.orbInitialized) {
+      this.orbInitialized = true;
+      this.orbVisibility = this.orbMode ? 1.0 : 0.0;
+    } else if (orbChanged) {
+      this.orbTransitionElapsed = 0;
+      this.orbCore.triggerShockwave(this.orbMode ? 'converge' : 'diverge');
+      this.flickFlash = Math.max(this.flickFlash, this.orbMode ? 0.45 : 0.85);
+    }
+
     if (state.layoutMode !== this.layoutMode || state.deckIndex !== this.lastDeckIndex) {
       this.flickFlash = 1.0;
     }
     this.layoutMode = state.layoutMode;
     this.lastDeckIndex = state.deckIndex;
 
-    const layerScale = this.layoutMode === 'deck' ? 1.0 : state.tableScale;
-    this.widgetLayer.scale.setScalar(layerScale);
-    this.tetherLayer.scale.setScalar(layerScale);
+    this.tableScale = this.layoutMode === 'deck' ? 1.0 : state.tableScale;
+    this.widgetLayer.scale.setScalar(this.tableScale);
+    this.tetherLayer.scale.setScalar(this.tableScale);
     this.tetherMat.color.set(effStyle.primaryHex);
+    this.orbCore.applyStyle(effStyle);
 
     const eligible = getDeckEligibleWidgets(state.widgets);
     const activeDeckWidget =
       eligible.length > 0 ? eligible[state.deckIndex % eligible.length] : null;
 
     const liveIds = new Set<string>();
+    let topologyChanged = false;
     for (const w of state.widgets) {
       liveIds.add(w.id);
       let entry = this.slots.get(w.id);
       const isDeckHero = this.layoutMode === 'deck' && activeDeckWidget?.id === w.id;
 
       if (!entry) {
+        topologyChanged = true;
         const inst = createWidgetInstance(w, effStyle);
         const slot = new THREE.Group();
         slot.userData.widgetId = w.id;
@@ -353,9 +452,10 @@ export class HoloScene {
         const handles = buildCornerHandles(w.id, w.type, effStyle);
         slot.add(handles.group);
 
+        const initP = this.orbMode ? 1.0 : 0.0;
         slot.position.set(w.position.x, w.position.y, w.position.z);
         slot.rotation.y = w.rotationY;
-        slot.scale.setScalar(w.scale);
+        slot.scale.setScalar(initP > 0.9 ? 0.001 : w.scale);
         this.widgetLayer.add(slot);
         entry = {
           inst,
@@ -363,6 +463,9 @@ export class HoloScene {
           handlesGroup: handles.group,
           handleDisposables: handles.disposables,
           handleMat: handles.mat,
+          openPos: new THREE.Vector3(w.position.x, w.position.y, w.position.z),
+          openRotY: w.rotationY,
+          openScale: w.scale,
           targetPos: new THREE.Vector3(w.position.x, w.position.y, w.position.z),
           targetRotY: w.rotationY,
           targetScale: w.scale,
@@ -371,6 +474,9 @@ export class HoloScene {
           widgetType: w.type,
           popTimer: 0,
           localFlash: 0,
+          convergeP: initP,
+          convergeDelayIdx: 0,
+          divergeDelayIdx: 0,
         };
         this.slots.set(w.id, entry);
       } else {
@@ -382,7 +488,7 @@ export class HoloScene {
 
       if (this.layoutMode === 'deck') {
         if (isDeckHero) {
-          entry.targetPos.set(0, 0.145, 0);
+          entry.targetPos.set(0, ORB_CENTER_Y, 0);
           entry.targetRotY = 0;
           entry.targetScale = w.type === 'globe' || w.type === 'arc-core' ? 1.16 : 1.18;
           entry.visibleTarget = true;
@@ -407,53 +513,124 @@ export class HoloScene {
       const isSelected = this.selectedId === w.id;
       entry.inst.setSelected(isSelected, effStyle);
       entry.handlesGroup.visible =
-        isSelected && this.layoutMode === 'table' && w.type !== 'radar-grid' && w.visible;
+        isSelected &&
+        !this.orbMode &&
+        this.layoutMode === 'table' &&
+        w.type !== 'radar-grid' &&
+        w.visible;
     }
 
     for (const [id, entry] of this.slots) {
       if (!liveIds.has(id)) {
+        topologyChanged = true;
         this.widgetLayer.remove(entry.slot);
         entry.inst.dispose();
         for (const d of entry.handleDisposables) d.dispose();
         this.slots.delete(id);
       }
     }
+
+    if (topologyChanged || orbChanged) {
+      this.recomputeStaggerIndices();
+    }
   }
 
   private updateTethers(): void {
-    const show = this.layoutMode === 'table' && this.reveal > 0.15;
-    this.tetherLayer.visible = show;
-    if (!show) return;
+    if (this.reveal <= 0.12) {
+      this.tetherLayer.visible = false;
+      return;
+    }
 
-    this.tetherMat.opacity = (this.ultraBloomBoost ? 0.42 : 0.26) * this.reveal;
-    const needed = this.slots.size * 12;
+    const orbLocalY = ORB_CENTER_Y / Math.max(0.2, this.tableScale);
+    const maxSegmentsPerSlot = TETHER_CURVE_SEGS;
+    const needed = Math.max(1, this.slots.size) * maxSegmentsPerSlot * 6;
     if (this.tetherPts.length < needed) {
       this.tetherPts = new Float32Array(needed);
       this.tetherGeo.setAttribute('position', new THREE.BufferAttribute(this.tetherPts, 3));
     }
 
     let cursor = 0;
+    let maxFlight = 0;
     for (const entry of this.slots.values()) {
-      if (!entry.visibleTarget || entry.widgetType === 'arc-core' || entry.widgetType === 'radar-grid') {
-        continue;
-      }
-      const p = entry.slot.position;
-      const topY = Math.max(0.01, p.y - 0.072);
-      this.tetherPts[cursor++] = 0;
-      this.tetherPts[cursor++] = 0.004;
-      this.tetherPts[cursor++] = 0;
-      this.tetherPts[cursor++] = p.x;
-      this.tetherPts[cursor++] = 0.004;
-      this.tetherPts[cursor++] = p.z;
+      if (!entry.slot.visible || !entry.visibleTarget) continue;
 
-      this.tetherPts[cursor++] = p.x;
-      this.tetherPts[cursor++] = 0.004;
-      this.tetherPts[cursor++] = p.z;
-      this.tetherPts[cursor++] = p.x;
-      this.tetherPts[cursor++] = topY;
-      this.tetherPts[cursor++] = p.z;
+      const p = entry.convergeP;
+      const inFlight = p > 0.015 && p < 0.96;
+
+      if (inFlight) {
+        if (entry.widgetType === 'radar-grid') continue;
+        const flightStrength = Math.sin(p * Math.PI);
+        if (flightStrength > maxFlight) maxFlight = flightStrength;
+
+        // Curved quadratic Bezier energy streak whipping tangentially into the orb center.
+        const sx = entry.slot.position.x;
+        const sy = entry.slot.position.y;
+        const sz = entry.slot.position.z;
+        const ex = 0;
+        const ey = orbLocalY;
+        const ez = 0;
+
+        // Perpendicular tangent vector in XZ plane for graceful vortex arc.
+        const tx = -(sz - ez);
+        const tz = sx - ex;
+        const len = Math.max(0.001, Math.hypot(tx, tz));
+        const arcOffset = Math.min(0.22, len * 0.42) * flightStrength;
+        const cx = (sx + ex) * 0.5 + (tx / len) * arcOffset;
+        const cy = (sy + ey) * 0.5 + 0.032 * flightStrength;
+        const cz = (sz + ez) * 0.5 + (tz / len) * arcOffset;
+
+        let prevX = sx;
+        let prevY = sy;
+        let prevZ = sz;
+        for (let i = 1; i <= TETHER_CURVE_SEGS; i++) {
+          const t = i / TETHER_CURVE_SEGS;
+          const inv = 1 - t;
+          const x = inv * inv * sx + 2 * inv * t * cx + t * t * ex;
+          const y = inv * inv * sy + 2 * inv * t * cy + t * t * ey;
+          const z = inv * inv * sz + 2 * inv * t * cz + t * t * ez;
+
+          this.tetherPts[cursor++] = prevX;
+          this.tetherPts[cursor++] = prevY;
+          this.tetherPts[cursor++] = prevZ;
+          this.tetherPts[cursor++] = x;
+          this.tetherPts[cursor++] = y;
+          this.tetherPts[cursor++] = z;
+
+          prevX = x;
+          prevY = y;
+          prevZ = z;
+        }
+      } else if (
+        !this.orbMode &&
+        this.layoutMode === 'table' &&
+        p <= 0.015 &&
+        entry.widgetType !== 'arc-core' &&
+        entry.widgetType !== 'radar-grid'
+      ) {
+        const pos = entry.slot.position;
+        const topY = Math.max(0.01, pos.y - 0.072);
+        this.tetherPts[cursor++] = 0;
+        this.tetherPts[cursor++] = 0.004;
+        this.tetherPts[cursor++] = 0;
+        this.tetherPts[cursor++] = pos.x;
+        this.tetherPts[cursor++] = 0.004;
+        this.tetherPts[cursor++] = pos.z;
+
+        this.tetherPts[cursor++] = pos.x;
+        this.tetherPts[cursor++] = 0.004;
+        this.tetherPts[cursor++] = pos.z;
+        this.tetherPts[cursor++] = pos.x;
+        this.tetherPts[cursor++] = topY;
+        this.tetherPts[cursor++] = pos.z;
+      }
     }
 
+    const hasLines = cursor > 0;
+    this.tetherLayer.visible = hasLines;
+    if (!hasLines) return;
+
+    const baseOpacity = this.ultraBloomBoost ? 0.40 : 0.25;
+    this.tetherMat.opacity = (baseOpacity + maxFlight * 0.42) * this.reveal;
     const attr = this.tetherGeo.getAttribute('position') as THREE.BufferAttribute | undefined;
     if (attr) {
       this.tetherGeo.setDrawRange(0, cursor / 3);
@@ -481,10 +658,19 @@ export class HoloScene {
     this.tableRoot.updateMatrixWorld(true);
     this.raycaster.setFromCamera(this.ndc, resolvePickCamera(camera));
 
+    // When orb mode is active, tapping the hovering singularity orb toggles the layout back open.
+    if (this.orbMode && this.orbVisibility > 0.2 && this.orbCore.group.visible) {
+      const orbHits = this.raycaster.intersectObject(this.orbCore.hitMesh, false);
+      if (orbHits.length > 0) {
+        return { widgetId: ORB_WIDGET_ID, isResizeHandle: false };
+      }
+      return null;
+    }
+
     // Check active corner resize handles first so thumb grabs on corners always resize cleanly.
     if (this.selectedId && this.layoutMode === 'table') {
       const selEntry = this.slots.get(this.selectedId);
-      if (selEntry && selEntry.handlesGroup.visible) {
+      if (selEntry && selEntry.handlesGroup.visible && selEntry.convergeP < 0.1) {
         const handleTargets: THREE.Object3D[] = [];
         selEntry.handlesGroup.traverse((obj) => {
           if (obj.userData?.resizeHandle === true) handleTargets.push(obj);
@@ -505,7 +691,7 @@ export class HoloScene {
         if (cur.userData?.widgetId) {
           const id = String(cur.userData.widgetId);
           const entry = this.slots.get(id);
-          if (entry && entry.slot.visible && entry.visibleTarget) {
+          if (entry && entry.slot.visible && entry.visibleTarget && entry.convergeP < 0.25) {
             return { widgetId: id, isResizeHandle: false };
           }
           break;
@@ -579,7 +765,17 @@ export class HoloScene {
       this.reveal = Math.max(revealTarget, this.reveal - dt * revealRate);
     }
 
-    this.flickFlash = Math.max(0, this.flickFlash - dt * 3.2);
+    this.flickFlash = Math.max(0, this.flickFlash - dt * 3.0);
+    this.orbTransitionElapsed += dt;
+
+    // Smoothly ramp singularity orb visibility.
+    const orbVisTarget = this.orbMode ? 1.0 : 0.0;
+    const orbVisRate = this.orbMode ? 3.8 : 3.4;
+    if (this.orbVisibility < orbVisTarget) {
+      this.orbVisibility = Math.min(orbVisTarget, this.orbVisibility + dt * orbVisRate);
+    } else if (this.orbVisibility > orbVisTarget) {
+      this.orbVisibility = Math.max(orbVisTarget, this.orbVisibility - dt * orbVisRate);
+    }
 
     // Animate tabletop lock confirmation ripple ring.
     if (this.lockPulseProgress < 1.0) {
@@ -589,6 +785,18 @@ export class HoloScene {
       this.lockPulseMesh.scale.set(radius, 1, radius);
       this.lockPulseMat.opacity = (1 - this.lockPulseProgress) * 0.9;
       this.lockPulseMesh.visible = this.lockPulseProgress < 0.99;
+    }
+
+    // Animate subtle theme transition shockwave ring sweeping outward on the table.
+    if (this.themeWaveProgress < 1.0) {
+      this.themeWaveProgress = Math.min(1.0, this.themeWaveProgress + dt * 1.75);
+      const ease = 1 - Math.pow(1 - this.themeWaveProgress, 3);
+      const diameter = 0.14 + ease * 1.38;
+      this.themeWaveMesh.scale.set(diameter, 1, diameter);
+      this.themeWaveMat.uniforms.uOpacity.value = (1 - ease) * 0.68 * this.reveal;
+      this.themeWaveMesh.visible = this.themeWaveProgress < 0.99;
+    } else {
+      this.themeWaveMesh.visible = false;
     }
 
     const telemetry: TelemetrySnapshot = {
@@ -601,10 +809,76 @@ export class HoloScene {
 
     const effStyle = this.getEffectiveStyle();
     const springT = 1 - Math.exp(-dt * 12.5);
+    const orbLocalY = ORB_CENTER_Y / Math.max(0.2, this.tableScale);
+    this.tmpOrbCenter.set(0, orbLocalY, 0);
 
     for (const entry of this.slots.values()) {
-      entry.slot.position.lerp(entry.targetPos, springT);
-      let baseScale = THREE.MathUtils.lerp(entry.slot.scale.x, entry.targetScale, springT);
+      // 1) Update smooth open-state pose.
+      entry.openPos.lerp(entry.targetPos, springT);
+      entry.openScale = THREE.MathUtils.lerp(entry.openScale, entry.targetScale, springT);
+
+      let dRot = entry.targetRotY - entry.openRotY;
+      while (dRot > Math.PI) dRot -= Math.PI * 2;
+      while (dRot < -Math.PI) dRot += Math.PI * 2;
+      entry.openRotY += dRot * springT;
+
+      // 2) Advance staggered converge/diverge progress (0 = open, 1 = collapsed into orb).
+      const delay = (this.orbMode ? entry.convergeDelayIdx : entry.divergeDelayIdx) * 0.04;
+      if (this.orbTransitionElapsed >= delay) {
+        if (this.orbMode && entry.convergeP < 1.0) {
+          entry.convergeP = Math.min(1.0, entry.convergeP + dt / 0.42);
+        } else if (!this.orbMode && entry.convergeP > 0.0) {
+          entry.convergeP = Math.max(0.0, entry.convergeP - dt / 0.50);
+        }
+      }
+
+      // 3) Compose swirled converge or staggered-overshoot diverge transform around orb center.
+      const p = entry.convergeP;
+      let renderScale = entry.openScale;
+      if (p > 0.0005) {
+        const isGrid = entry.widgetType === 'radar-grid';
+        const centerY = isGrid ? entry.openPos.y : this.tmpOrbCenter.y;
+        const ox = entry.openPos.x - this.tmpOrbCenter.x;
+        const oy = entry.openPos.y - centerY;
+        const oz = entry.openPos.z - this.tmpOrbCenter.z;
+
+        let radialMult: number;
+        let swirlRad: number;
+        let scaleMult: number;
+        let yArc: number;
+
+        if (this.orbMode) {
+          // Converging inward: accelerating magnetic vortex spiral into the singularity.
+          radialMult = Math.max(0, 1 - p * p * p);
+          swirlRad = p * p * SWIRL_TOTAL_RAD;
+          scaleMult = Math.max(0.001, 1 - Math.pow(p, 1.55));
+          yArc = isGrid ? 0 : Math.sin(p * Math.PI) * 0.036;
+        } else {
+          // Diverging outward: crisp elastic radial burst with subtle ~7% overshoot.
+          const t = 1 - p;
+          const burst = easeOutBack(t);
+          radialMult = burst;
+          swirlRad = p * p * 1.9;
+          scaleMult = Math.max(0.001, burst);
+          yArc = isGrid ? 0 : Math.sin(t * Math.PI) * 0.026;
+        }
+
+        const cosA = Math.cos(swirlRad);
+        const sinA = Math.sin(swirlRad);
+        const rx = (ox * cosA - oz * sinA) * radialMult;
+        const rz = (ox * sinA + oz * cosA) * radialMult;
+
+        entry.slot.position.set(
+          this.tmpOrbCenter.x + rx,
+          centerY + oy * radialMult + yArc,
+          this.tmpOrbCenter.z + rz,
+        );
+        entry.slot.rotation.y = entry.openRotY + (isGrid ? swirlRad * 0.55 : swirlRad * 0.65);
+        renderScale = Math.max(0.001, entry.openScale * scaleMult);
+      } else {
+        entry.slot.position.copy(entry.openPos);
+        entry.slot.rotation.y = entry.openRotY;
+      }
 
       // Tactile shrink-and-pop feedback when tapped or resized.
       let popMult = 1.0;
@@ -623,24 +897,26 @@ export class HoloScene {
       }
       entry.localFlash = Math.max(0, entry.localFlash - dt * 3.8);
 
-      // Avoid compounding pop multiplier into the lerped baseScale by applying pop directly to child group?
-      // Better: compute visual scale cleanly using inst.group scale inside update via reveal * popMult!
-      entry.slot.scale.setScalar(baseScale);
-
-      let dRot = entry.targetRotY - entry.slot.rotation.y;
-      while (dRot > Math.PI) dRot -= Math.PI * 2;
-      while (dRot < -Math.PI) dRot += Math.PI * 2;
-      entry.slot.rotation.y += dRot * springT;
+      entry.slot.scale.setScalar(renderScale);
+      entry.handlesGroup.visible =
+        this.selectedId === entry.inst.id &&
+        !this.orbMode &&
+        p <= 0.02 &&
+        this.layoutMode === 'table' &&
+        entry.widgetType !== 'radar-grid' &&
+        entry.visibleTarget;
 
       const shouldShow =
         this.reveal > 0.01 &&
-        (entry.visibleTarget || (this.layoutMode === 'deck' && baseScale > 0.14));
+        p < 0.96 &&
+        (entry.visibleTarget || (this.layoutMode === 'deck' && entry.openScale > 0.14));
       entry.slot.visible = shouldShow;
 
       if (shouldShow) {
         const cardFlash = Math.max(
           entry.localFlash,
           entry.isDeckHero ? this.flickFlash : this.flickFlash * 0.3,
+          p > 0.05 && p < 0.9 ? Math.sin(p * Math.PI) * 0.55 : 0,
         );
         // Reset inner group scale before update so popMult never compounds across frames on panels.
         entry.inst.group.scale.setScalar(1.0);
@@ -650,6 +926,7 @@ export class HoloScene {
       }
     }
 
+    this.orbCore.update(dt, elapsedSec, this.orbVisibility, this.reveal, effStyle);
     this.updateTethers();
     return telemetry;
   }
@@ -661,9 +938,12 @@ export class HoloScene {
       for (const d of entry.handleDisposables) d.dispose();
     }
     this.slots.clear();
+    this.orbCore.dispose();
     this.tetherGeo.dispose();
     this.tetherMat.dispose();
     this.lockPulseMesh.geometry.dispose();
     this.lockPulseMat.dispose();
+    this.themeWaveMesh.geometry.dispose();
+    this.themeWaveMat.dispose();
   }
 }

@@ -86,10 +86,50 @@ describe('HoloStore & sync reducer', () => {
     expect(sanitizeSyncMessage({ type: 'SET_POWERED', powered: 'yes' })).toBeNull();
     expect(sanitizeSyncMessage({ type: 'SET_LAYOUT_MODE', mode: 'floating' })).toBeNull();
     expect(sanitizeSyncMessage({ type: 'SET_DECK_INDEX', index: Number.NaN })).toBeNull();
+    expect(sanitizeSyncMessage({ type: 'SET_ORB_MODE', orbMode: 'on' })).toBeNull();
+    expect(sanitizeSyncMessage({ type: 'SET_ORB_MODE', orbMode: true })).toEqual({
+      type: 'SET_ORB_MODE',
+      orbMode: true,
+    });
     expect(sanitizeSyncMessage({ type: 'SET_STYLE', styleId: 'bpad-glass' })).toEqual({
       type: 'SET_STYLE',
       styleId: 'bpad-glass',
     });
+    expect(sanitizeSyncMessage({ type: 'SET_STYLE', styleId: 'cyberpunk' })).toEqual({
+      type: 'SET_STYLE',
+      styleId: 'cyberpunk',
+    });
+  });
+
+  it('supports orbMode state, toggleOrbMode, SET_ORB_MODE sync, cyberpunk preset, and legacy migration', () => {
+    const store = new HoloStore(createDefaultState(), false);
+    expect(store.getState().orbMode).toBe(false);
+
+    store.setOrbMode(true);
+    expect(store.getState().orbMode).toBe(true);
+
+    store.toggleOrbMode();
+    expect(store.getState().orbMode).toBe(false);
+
+    store.toggleOrbMode();
+    expect(store.getState().orbMode).toBe(true);
+
+    store.setStyle('cyberpunk');
+    expect(store.getState().styleId).toBe('cyberpunk');
+
+    const viaSync = applySyncMessage(createDefaultState(), { type: 'SET_ORB_MODE', orbMode: true });
+    expect(viaSync.orbMode).toBe(true);
+
+    const legacy = sanitizeSceneState({ styleId: 'cyberpunk', widgets: [] });
+    expect(legacy).not.toBeNull();
+    expect(legacy!.styleId).toBe('cyberpunk');
+    expect(legacy!.orbMode).toBe(false);
+
+    const persistedTrue = sanitizeSceneState({ styleId: 'jarvis', orbMode: true, widgets: [] });
+    expect(persistedTrue!.orbMode).toBe(true);
+
+    store.resetLayout();
+    expect(store.getState().orbMode).toBe(false);
   });
 
   it('throttles UPSERT_WIDGET per widget id without dropping concurrent widget updates', () => {
