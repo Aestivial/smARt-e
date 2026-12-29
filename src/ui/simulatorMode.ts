@@ -432,23 +432,27 @@ export function mountSimulatorMode(
     handDotEl.className = 'status-dot fallback';
     try {
       await handTracker.start();
-      if (disposed) {
+      if (disposed || !handsStarting) {
+        if (disposed) stopHands();
+        return;
+      }
+      if (!handTracker.isActive()) {
+        const reason = handsStatusText;
         stopHands();
+        handsStatusText = reason;
+        if (dockOpen && activeTab === 'system') renderDock();
+        showToast(`Hands unavailable: ${reason}`, 2600);
         return;
       }
       handsStarting = false;
-      if (!handTracker.isActive()) {
-        stopHands();
-        showToast(`Hands unavailable: ${handsStatusText}`, 2600);
-        return;
-      }
       syncQuickPills();
       showToast('Hand Tracking active · Pinch or Snap', 1800);
     } catch (err) {
-      if (disposed) return;
-      handsStarting = false;
-      stopHands();
+      if (disposed || !handsStarting) return;
       const msg = err instanceof Error ? err.message : 'Camera access denied';
+      stopHands();
+      handsStatusText = msg;
+      if (dockOpen && activeTab === 'system') renderDock();
       showToast(`Hands unavailable: ${msg}`, 2600);
     }
   };
@@ -465,7 +469,7 @@ export function mountSimulatorMode(
     micStarting = true;
     try {
       await snapDetector.start();
-      if (disposed) {
+      if (disposed || !micStarting) {
         snapDetector.stop();
         return;
       }
@@ -474,7 +478,7 @@ export function mountSimulatorMode(
       showToast('Snap Mic listening · Snap fingers to toggle Orb', 2000);
       if (dockOpen && activeTab === 'system') renderDock();
     } catch (err) {
-      if (disposed) return;
+      if (disposed || !micStarting) return;
       micStarting = false;
       syncQuickPills();
       const msg = err instanceof Error ? err.message : 'Mic access denied';
@@ -484,8 +488,9 @@ export function mountSimulatorMode(
 
   const onVisibilityChange = () => {
     if (document.hidden) {
-      if (handTracker.isActive()) stopHands();
-      if (snapDetector.isActive()) snapDetector.stop();
+      stopHands();
+      micStarting = false;
+      snapDetector.stop();
       syncQuickPills();
     }
   };

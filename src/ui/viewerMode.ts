@@ -343,22 +343,25 @@ export function mountViewerMode(
     handDotEl.className = 'status-dot fallback';
 
     const handleHandsFailure = (detail: string) => {
-      handsStarting = false;
+      const reason = detail || 'Unavailable';
       stopHands();
       if (sessionActive) {
         // Android Camera2/HAL gives WebXR immersive-ar exclusive hardware lock on the camera.
         camBannerEl.hidden = false;
         handsStatusText = 'ARCore holds camera lock';
+        if (dockOpen && activeTab === 'system') renderDock();
         showToast('ARCore holds camera — use Snap Mic or Exit AR', 2600);
       } else {
-        showToast(`Hand Cam unavailable: ${detail}`, 2600);
+        handsStatusText = reason;
+        if (dockOpen && activeTab === 'system') renderDock();
+        showToast(`Hand Cam unavailable: ${reason}`, 2600);
       }
     };
 
     try {
       await handTracker.start();
-      if (disposed) {
-        stopHands();
+      if (disposed || !handsStarting) {
+        if (disposed) stopHands();
         return;
       }
       if (!handTracker.isActive()) {
@@ -370,7 +373,7 @@ export function mountViewerMode(
       syncQuickPills();
       showToast('Hand Cam active · Snap toggles Orb', 1800);
     } catch (err) {
-      if (disposed) return;
+      if (disposed || !handsStarting) return;
       const msg = err instanceof Error ? err.message : 'Camera access denied';
       handleHandsFailure(msg);
     }
@@ -388,7 +391,7 @@ export function mountViewerMode(
     micStarting = true;
     try {
       await snapDetector.start();
-      if (disposed) {
+      if (disposed || !micStarting) {
         snapDetector.stop();
         return;
       }
@@ -399,7 +402,7 @@ export function mountViewerMode(
       showToast('Snap Mic live · Snap fingers to toggle Orb', 2000);
       if (dockOpen && activeTab === 'system') renderDock();
     } catch (err) {
-      if (disposed) return;
+      if (disposed || !micStarting) return;
       micStarting = false;
       syncQuickPills();
       const msg = err instanceof Error ? err.message : 'Mic access denied';
@@ -485,8 +488,9 @@ export function mountViewerMode(
 
   const onVisibilityChange = () => {
     if (document.hidden) {
-      if (handTracker.isActive()) stopHands();
-      if (snapDetector.isActive()) snapDetector.stop();
+      stopHands();
+      micStarting = false;
+      snapDetector.stop();
       syncQuickPills();
     }
   };
