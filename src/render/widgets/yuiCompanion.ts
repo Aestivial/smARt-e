@@ -1,3 +1,5 @@
+import { MicroPoses, type YuiEmotion } from '../yuiMicroPoses';
+import { createRibbon } from './stardustRibbon';
 import * as THREE from 'three';
 import type { StyleConfig } from '../../core/types';
 import { createGlowSprite } from '../glowUtils';
@@ -7,8 +9,6 @@ import { YuiChoreography } from '../yuiChoreography';
 import { ORB_CENTER_Y } from './orbCore';
 
 export const YUI_COMPANION_ID = '__yui-companion__';
-
-const TRAIL_COUNT = 26;
 
 function createChibiFaceTexture(blinking = false): THREE.CanvasTexture {
   const canvas = document.createElement('canvas');
@@ -93,7 +93,7 @@ function createWingGeometry(upper: boolean): THREE.ShapeGeometry {
     shape.quadraticCurveTo(0.004, -0.004, 0, 0);
   } else {
     shape.moveTo(0, -0.003);
-    shape.bezierCurveTo(0.010, -0.002, 0.028, -0.012, 0.027, -0.026);
+    shape.bezierCurveTo(0.01, -0.002, 0.028, -0.012, 0.027, -0.026);
     shape.bezierCurveTo(0.024, -0.036, 0.009, -0.026, 0.003, -0.012);
     shape.closePath();
   }
@@ -130,11 +130,15 @@ export class YuiCompanion {
   private dressMat: THREE.MeshStandardMaterial;
   private trimMat: THREE.MeshBasicMaterial;
   private pendantMat: THREE.MeshBasicMaterial;
-  private trailGeo: THREE.BufferGeometry;
-  private trailPos: Float32Array;
-  private trailMat: THREE.PointsMaterial;
-  private trailPoints: THREE.Vector3[] = [];
-  private trailAccum = 0;
+  readonly ribbon = createRibbon();
+  private readonly fallback = new MicroPoses();
+  wings = true;
+  interval = 0.033;
+  reduced = false;
+  emotion(key: YuiEmotion) {
+    if (key === 'wave') this.triggerTwirl();
+    else (this.customAsset?.poses ?? this.fallback).trigger(key);
+  }
 
   private orbitBehavior = new YuiChoreography({
     orbRadius: 0.122,
@@ -144,7 +148,7 @@ export class YuiCompanion {
   });
   private tmpCamLocal = new THREE.Vector3();
   private twirlTimer = 0;
-  private blinkTimer = 3.2;
+
   private disposables: Array<{ dispose: () => void }> = [];
 
   constructor(style: StyleConfig) {
@@ -214,7 +218,15 @@ export class YuiCompanion {
       map: this.faceTexOpen,
       transparent: false,
     });
-    const faceGeo = new THREE.SphereGeometry(0.0178, 16, 12, Math.PI * 0.26, Math.PI * 0.48, Math.PI * 0.28, Math.PI * 0.48);
+    const faceGeo = new THREE.SphereGeometry(
+      0.0178,
+      16,
+      12,
+      Math.PI * 0.26,
+      Math.PI * 0.48,
+      Math.PI * 0.28,
+      Math.PI * 0.48,
+    );
     const face = new THREE.Mesh(faceGeo, this.faceMat);
     // Three.js SphereGeometry places phi = 0.5*PI directly on +Z, so keep rotation.y = 0.
     face.rotation.y = 0;
@@ -259,7 +271,7 @@ export class YuiCompanion {
     const ribbonGeo = new THREE.TorusGeometry(0.0108, 0.0018, 6, 20);
     ribbonGeo.rotateX(Math.PI / 2);
     const ribbon = new THREE.Mesh(ribbonGeo, this.trimMat);
-    ribbon.position.set(0, 0.040, 0);
+    ribbon.position.set(0, 0.04, 0);
     this.placeholderRig.add(ribbon);
 
     const hemGeo = new THREE.TorusGeometry(0.0255, 0.0012, 6, 24);
@@ -344,22 +356,8 @@ export class YuiCompanion {
     this.disposables.push(hitGeo, hitMat);
 
     // ---- Smooth pixie-dust orbit trail ----
-    this.trailPos = new Float32Array(TRAIL_COUNT * 3);
-    this.trailGeo = new THREE.BufferGeometry();
-    this.trailGeo.setAttribute('position', new THREE.BufferAttribute(this.trailPos, 3));
-    this.trailMat = new THREE.PointsMaterial({
-      color: style.secondaryHex,
-      size: 0.0065,
-      transparent: true,
-      opacity: 0.68,
-      blending: THREE.AdditiveBlending,
-      depthWrite: false,
-    });
-    const trail = new THREE.Points(this.trailGeo, this.trailMat);
-    trail.frustumCulled = false;
-    this.group.add(trail);
-    this.disposables.push(this.trailGeo, this.trailMat);
-
+    this.group.add(this.ribbon.mesh);
+    this.disposables.push(this.ribbon);
     this.applyStyle(style);
   }
 
@@ -389,7 +387,8 @@ export class YuiCompanion {
   }
 
   triggerTwirl(): void {
-    this.twirlTimer = 0.68;
+    this.twirlTimer = this.reduced ? 0 : 0.68;
+    (this.customAsset?.poses ?? this.fallback).trigger('wave');
     this.orbitBehavior.onUserTap();
     this.customAsset?.onInteract?.();
   }
@@ -403,7 +402,6 @@ export class YuiCompanion {
     this.wingMat.uniforms.uScanSpeed.value = style.scanlineSpeed * 0.65;
     this.wingMat.uniforms.uGlow.value = style.glowIntensity * 1.15;
     this.auraSprite.material.color.set(style.primaryHex);
-    this.trailMat.color.set(style.secondaryHex);
   }
 
   update(
@@ -415,18 +413,23 @@ export class YuiCompanion {
     style: StyleConfig,
     camera?: THREE.Camera,
   ): void {
+    const poses = this.customAsset?.poses ?? this.fallback;
+    poses.update(dt, reveal > 0.98);
+    if (this.customAsset) this.customAsset.wings = this.wings;
     const show = visible && reveal > 0.04;
     this.group.visible = show;
-    if (!show) return;
+    if (!show) {
+      this.ribbon.update(0, 0, 0, 0, this.interval, 0);
+      return;
+    }
 
     this.wingMat.uniforms.uTime.value = elapsedSec;
 
     // Resolve camera position in orb-local coordinates so Yui's adaptive gaze tracks the viewer.
-    let camLocal = { x: 0, y: 0.14, z: 0.5 };
+    const camLocal = this.tmpCamLocal.set(0, 0.14, 0.5);
     if (camera) {
       camera.getWorldPosition(this.tmpCamLocal);
       this.group.worldToLocal(this.tmpCamLocal);
-      camLocal = { x: this.tmpCamLocal.x, y: this.tmpCamLocal.y, z: this.tmpCamLocal.z };
     }
 
     // Drive smooth critically damped orbit, banking, and glance/mood choreography.
@@ -441,63 +444,44 @@ export class YuiCompanion {
 
     // Slight joyful hop during tap/swap twirl.
     let twirlSpin = 0;
-    let twirlHop = 0;
+    let twirlHop = this.reduced ? 0 : poses.celebrateHop * 0.034;
     if (this.twirlTimer > 0) {
       this.twirlTimer = Math.max(0, this.twirlTimer - safeDt);
       const u = 1 - this.twirlTimer / 0.68;
       twirlSpin = Math.sin(u * Math.PI * 0.5) * Math.PI * 2;
-      twirlHop = Math.sin(u * Math.PI) * 0.026;
+      twirlHop += Math.sin(u * Math.PI) * 0.026;
     }
 
     const { x, y, z } = choreo.position;
     this.orbitPivot.position.set(x, y + twirlHop, z);
     this.orbitPivot.rotation.y = choreo.bodyYaw + twirlSpin;
-    this.bodyTilt.rotation.z = choreo.bank;
+    this.bodyTilt.rotation.z = choreo.bank + (this.placeholderRig.visible ? 0.16 * poses.curiousTilt : 0);
     this.bodyTilt.rotation.x = 0.08;
 
     // Flutter butterfly wings & gentle idle arm sway on placeholder rig.
     if (this.placeholderRig.visible) {
       const flutterSpeed = this.twirlTimer > 0 ? 28 : 19;
       const flap = 0.24 + 0.42 * (0.5 + 0.5 * Math.sin(elapsedSec * flutterSpeed));
+      this.wingL.visible = this.wingR.visible = this.wings;
+      this.wingL.rotation.z = 0.45 * poses.sleepyIdle;
+      this.wingR.rotation.z = -this.wingL.rotation.z;
       this.wingL.rotation.y = flap;
       this.wingR.rotation.y = -flap;
       this.armL.rotation.z = -0.42 + Math.sin(elapsedSec * 2.8) * 0.12;
       this.armR.rotation.z = 0.42 - Math.sin(elapsedSec * 2.8 + 0.5) * 0.12;
 
       // Natural non-periodic blinking from choreography engine.
-      if (choreo.expressions.blink > 0.45) {
-        this.faceMat.map = this.faceTexBlink;
-        this.faceMat.needsUpdate = true;
-      } else {
-        this.faceMat.map = this.faceTexOpen;
-        this.faceMat.needsUpdate = true;
-      }
-      void this.blinkTimer;
+      this.faceMat.map = choreo.expressions.blink > 0.45 ? this.faceTexBlink : this.faceTexOpen;
     }
 
     // Gentle pixie aura breathing.
     const pulse = 1 + 0.12 * Math.sin(elapsedSec * 4.2);
     this.auraSprite.scale.setScalar(0.11 * pulse);
-    this.auraSprite.material.opacity = 0.36 * reveal * (0.85 + style.glowIntensity * 0.12);
+    this.auraSprite.material.opacity =
+      (this.customAsset ? 0.12 : 0.36) * reveal * (0.85 + style.glowIntensity * 0.12);
 
     // Record orbiting pixie-dust trail behind Yui.
-    this.trailAccum += safeDt;
-    if (this.trailAccum >= 0.04) {
-      this.trailAccum = 0;
-      this.trailPoints.unshift(new THREE.Vector3(x, y + 0.04 + twirlHop, z));
-      if (this.trailPoints.length > TRAIL_COUNT) this.trailPoints.pop();
-
-      for (let i = 0; i < TRAIL_COUNT; i++) {
-        const pt = this.trailPoints[Math.min(i, this.trailPoints.length - 1)];
-        if (!pt) continue;
-        this.trailPos[i * 3] = pt.x;
-        this.trailPos[i * 3 + 1] = pt.y + Math.sin(elapsedSec * 3.0 + i * 0.6) * 0.002;
-        this.trailPos[i * 3 + 2] = pt.z;
-      }
-      const attr = this.trailGeo.getAttribute('position') as THREE.BufferAttribute;
-      attr.needsUpdate = true;
-    }
-    this.trailMat.opacity = 0.62 * reveal;
+    this.ribbon.update(safeDt, x, y + 0.04 + twirlHop, z, this.interval, this.reduced ? 0 : 0.86 * reveal);
   }
 
   dispose(): void {

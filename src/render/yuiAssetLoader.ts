@@ -1,3 +1,4 @@
+import { FairyRig, MicroPoses } from './yuiMicroPoses';
 import * as THREE from 'three';
 
 const YUI_IDB_NAME = 'smart-e-yui-assets-v1';
@@ -25,6 +26,8 @@ export interface LoadedYuiAsset {
     cameraLocal?: { x: number; y: number; z: number },
     orbMode?: boolean,
   ) => void;
+  poses?: MicroPoses;
+  wings?: boolean;
   onInteract?: () => void;
   dispose: () => void;
 }
@@ -186,6 +189,10 @@ export async function parseYuiModelBuffer(buffer: ArrayBuffer, name: string): Pr
   const { GLTFLoader } = await import('three/examples/jsm/loaders/GLTFLoader.js');
   const loader = new GLTFLoader();
 
+  if (name.toLowerCase().endsWith('.vrm')) {
+    const { VRMLoaderPlugin } = await import('@pixiv/three-vrm');
+    loader.register((parser) => new VRMLoaderPlugin(parser));
+  }
   const gltf = await loader.parseAsync(buffer, '');
   const model = gltf.scene;
   const meta = detectVrmMetadata((gltf as { parser?: { json?: unknown } }).parser?.json);
@@ -205,7 +212,12 @@ export async function parseYuiModelBuffer(buffer: ArrayBuffer, name: string): Pr
   });
 
   if (gltf.animations.length === 0 && meta.isVrm) {
-    relaxHumanoidTPose(model);
+    const normalized = gltf.userData.vrm?.humanoid;
+    if (normalized) {
+      normalized.getNormalizedBoneNode('leftUpperArm')?.rotateZ(-1.05);
+      normalized.getNormalizedBoneNode('rightUpperArm')?.rotateZ(1.05);
+      normalized.update();
+    } else relaxHumanoidTPose(model);
   }
 
   // Normalize scale & center pivot cleanly to fairy height (~9.8 cm) above local y = 0.
@@ -241,13 +253,25 @@ export async function parseYuiModelBuffer(buffer: ArrayBuffer, name: string): Pr
     }
   }
 
+  const vrm = gltf.userData.vrm as import('@pixiv/three-vrm').VRM | undefined;
+  const rig = vrm ? new FairyRig(vrm) : null;
+  const poses = new MicroPoses();
   return {
+    poses,
+    wings: true,
+    onUpdate(this: LoadedYuiAsset, dt, t) {
+      rig?.restore();
+      mixer?.update(dt);
+      rig?.apply(poses, dt, t, this.wings !== false);
+      vrm?.update(dt);
+    },
     root: wrapper,
     mixer,
     name: name.slice(0, 64),
     isVrm: meta.isVrm || name.toLowerCase().endsWith('.vrm'),
     vrmVersion: meta.vrmVersion,
     dispose() {
+      rig?.dispose();
       mixer?.stopAllAction();
       mixer?.uncacheRoot(model);
       disposeObjectTree(model);

@@ -21,7 +21,7 @@ const EXPRESSION_CHIPS = ['neutral', 'happy', 'relaxed', 'surprised', 'sad', 'an
 
 /**
  * Transparent holographic Three.js showcase route (`/#yui`) running `@pixiv/three-vrm`
- * + Mixamo retargeting on `yui_vroid.vrm`, `hover.fbx`, `wave.fbx`, and `talk.fbx`.
+ * + Mixamo retargeting on `yui_vroid_mobile.vrm` and `clips_baked.bin`.
  * Exposes `window.yuiStage` for console/external integration.
  */
 export function mountYuiPreviewMode(
@@ -29,7 +29,8 @@ export function mountYuiPreviewMode(
   onNavigate: (hash: string) => void,
 ): ModeController {
   root.innerHTML = `
-    <div class="viewport-stage" style="background: radial-gradient(56% 52% at 50% 42%, rgba(82, 236, 255, 0.14), rgba(255, 110, 199, 0.08) 48%, rgba(5, 9, 17, 0.96) 86%);">
+    <div class="viewport-stage yui-stage">
+      <div class="aureole" aria-hidden="true"><i></i><i></i><i></i><i></i></div>
       <canvas class="webgl-canvas" id="yui-stage-canvas"></canvas>
 
       <div class="hud-overlay">
@@ -49,20 +50,20 @@ export function mountYuiPreviewMode(
           </nav>
         </div>
 
-        <div class="viewer-bottom-slot" style="width:min(520px, calc(100vw - 40px));">
-          <div class="sel-bar hud-interactive" style="gap:6px;padding:7px 10px;">
-            <button class="hud-btn small primary" id="btn-yui-wave">Wave Greeting</button>
-            <button class="hud-btn small" id="btn-yui-talk">Talk Gesture</button>
-            <span class="pill-sep" aria-hidden="true"></span>
-            <div id="yui-expr-chips" style="display:flex;align-items:center;gap:4px;overflow-x:auto;">
+        <div class="viewer-bottom-slot yui-console glass-surface hud-interactive">
+          <div class="yui-actions">
+            <button class="hud-btn primary" id="btn-yui-wave">Wave</button>
+            <button class="hud-btn" id="btn-yui-talk">Talk</button>
+            <button class="hud-btn" id="btn-yui-wings" aria-pressed="true" disabled>Wings</button>
+          </div>
+          <div id="yui-expr-chips" aria-label="Expression">
               ${EXPRESSION_CHIPS.map(
                 (name) =>
                   `<button class="hud-btn small ${name === 'neutral' ? 'active' : ''}" data-expr="${escapeHtml(name)}">${escapeHtml(name)}</button>`,
               ).join('')}
-            </div>
           </div>
-          <div class="glass-surface hud-interactive" style="display:flex;align-items:center;gap:10px;padding:6px 14px;border-radius:999px;width:min(280px, 100%);">
-            <span class="mono" style="font-size:10px;color:var(--text-muted);white-space:nowrap;">WEIGHT</span>
+          <div class="yui-weight">
+            <label class="mono" for="yui-expr-weight">Intensity</label>
             <input class="hud-range" id="yui-expr-weight" type="range" min="0" max="1" step="0.05" value="1" aria-label="Expression weight" />
             <span class="mono" id="yui-expr-val" style="font-size:10px;min-width:28px;text-align:right;">1.00</span>
           </div>
@@ -71,7 +72,9 @@ export function mountYuiPreviewMode(
     </div>
   `;
 
+  const listeners = new AbortController();
   const canvasEl = root.querySelector<HTMLCanvasElement>('#yui-stage-canvas')!;
+  const wings = root.querySelector<HTMLButtonElement>('#btn-yui-wings')!;
   const statusDot = root.querySelector<HTMLSpanElement>('#yui-status-dot')!;
   const statusTxt = root.querySelector<HTMLSpanElement>('#yui-status-text')!;
   const weightInput = root.querySelector<HTMLInputElement>('#yui-expr-weight')!;
@@ -87,7 +90,8 @@ export function mountYuiPreviewMode(
     },
     onReady() {
       statusDot.className = 'status-dot locked';
-      statusTxt.textContent = 'YUI LIVE · BAKED HOVER (NO FBX)';
+      wings.disabled = false;
+      statusTxt.textContent = 'YUI · LIVE';
     },
     onError(err) {
       statusDot.className = 'status-dot searching';
@@ -113,47 +117,74 @@ export function mountYuiPreviewMode(
     lastExpr = name;
   };
 
+  wings.onclick = () => {
+    const enabled = wings.getAttribute('aria-pressed') !== 'true';
+    wings.setAttribute('aria-pressed', String(enabled));
+    stage.showWings(enabled);
+  };
   const onResize = () => stage.resize(window.innerWidth, window.innerHeight);
   window.addEventListener('resize', onResize);
 
-  root.querySelector('#btn-yui-wave')?.addEventListener('click', () => {
-    soundFx.play('ready');
-    stage.playGreeting();
-  });
+  root.querySelector('#btn-yui-wave')?.addEventListener(
+    'click',
+    () => {
+      soundFx.play('ready');
+      stage.playGreeting();
+    },
+    { signal: listeners.signal },
+  );
 
-  root.querySelector('#btn-yui-talk')?.addEventListener('click', () => {
-    soundFx.play('tap');
-    stage.playGesture();
-  });
+  root.querySelector('#btn-yui-talk')?.addEventListener(
+    'click',
+    () => {
+      soundFx.play('tap');
+      stage.playGesture();
+    },
+    { signal: listeners.signal },
+  );
 
   root.querySelectorAll<HTMLButtonElement>('[data-expr]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const name = btn.dataset.expr;
-      if (!name) return;
-      activeExpr = name;
-      root.querySelectorAll<HTMLButtonElement>('[data-expr]').forEach((b) => {
-        b.classList.toggle('active', b === btn);
-      });
+    btn.addEventListener(
+      'click',
+      () => {
+        const name = btn.dataset.expr;
+        if (!name) return;
+        activeExpr = name;
+        root.querySelectorAll<HTMLButtonElement>('[data-expr]').forEach((b) => {
+          b.classList.toggle('active', b === btn);
+        });
+        const w = Number(weightInput.value);
+        applyExpression(name, name === 'neutral' ? 0 : w);
+        soundFx.play('tick');
+      },
+      { signal: listeners.signal },
+    );
+  });
+
+  weightInput.addEventListener(
+    'input',
+    () => {
       const w = Number(weightInput.value);
-      applyExpression(name, name === 'neutral' ? 0 : w);
-      soundFx.play('tick');
-    });
-  });
+      weightVal.textContent = w.toFixed(2);
+      if (activeExpr !== 'neutral') {
+        stage.setExpression(activeExpr, w);
+      }
+    },
+    { signal: listeners.signal },
+  );
 
-  weightInput.addEventListener('input', () => {
-    const w = Number(weightInput.value);
-    weightVal.textContent = w.toFixed(2);
-    if (activeExpr !== 'neutral') {
-      stage.setExpression(activeExpr, w);
-    }
-  });
-
-  root.querySelector('#btn-yui-sim')?.addEventListener('click', () => onNavigate('#sim'));
-  root.querySelector('#btn-yui-home')?.addEventListener('click', () => onNavigate('#home'));
+  root
+    .querySelector('#btn-yui-sim')
+    ?.addEventListener('click', () => onNavigate('#sim'), { signal: listeners.signal });
+  root
+    .querySelector('#btn-yui-home')
+    ?.addEventListener('click', () => onNavigate('#home'), { signal: listeners.signal });
 
   return {
     dispose() {
       window.removeEventListener('resize', onResize);
+      listeners.abort();
+      wings.onclick = null;
       delete window.yuiStage;
       stage.dispose();
     },

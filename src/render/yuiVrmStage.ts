@@ -1,3 +1,4 @@
+import { FairyRig, MicroPoses } from './yuiMicroPoses';
 import type { MToonMaterial, VRM } from '@pixiv/three-vrm';
 import * as THREE from 'three';
 import { decodeBakedClip } from './decodeBakedClip';
@@ -16,6 +17,8 @@ export const DEFAULT_YUI_URLS: Required<YuiAssetUrls> = {
 };
 
 export interface YuiVrmController {
+  readonly poses: MicroPoses;
+  wings: boolean;
   readonly vrm: VRM;
   readonly root: THREE.Group;
   readonly mixer: THREE.AnimationMixer;
@@ -34,6 +37,7 @@ export interface YuiVrmController {
       cameraLocal?: { x: number; y: number; z: number };
       orbMode?: boolean;
       applyBehaviorPose?: boolean;
+      externalPoseClock?: boolean;
     },
   ) => void;
   dispose: () => void;
@@ -52,7 +56,7 @@ function applyHolographicRimGlow(vrm: VRM): void {
       const maybeMToon = mat as Partial<MToonMaterial> & { isMToonMaterial?: boolean };
       if (maybeMToon.isMToonMaterial || 'parametricRimColorFactor' in maybeMToon) {
         // Subtle cyan rim Fresnel built directly into MToon shader (zero geometry bleed).
-        maybeMToon.parametricRimColorFactor?.set('#52ecff');
+        maybeMToon.parametricRimColorFactor?.set('#458797');
         maybeMToon.parametricRimFresnelPowerFactor = 3.2;
         maybeMToon.parametricRimLiftFactor = 0.08;
         maybeMToon.rimLightingMixFactor = 0.55;
@@ -82,7 +86,10 @@ export async function loadYuiVrmController(
   urls: YuiAssetUrls = {},
   onProgress?: (label: string) => void,
 ): Promise<YuiVrmController> {
-  const resolved = { ...DEFAULT_YUI_URLS, ...urls };
+  const resolved = {
+    vrmUrl: urls.vrmUrl ?? DEFAULT_YUI_URLS.vrmUrl,
+    clipsUrl: urls.clipsUrl ?? DEFAULT_YUI_URLS.clipsUrl,
+  };
 
   onProgress?.('Loading VRM engine…');
   const [{ GLTFLoader }, { VRMLoaderPlugin, VRMUtils }, clipResp] = await Promise.all([
@@ -179,7 +186,10 @@ export async function loadYuiVrmController(
   };
   mixer.addEventListener('finished', onFinished);
 
+  const rig = new FairyRig(vrm);
+  const poses = new MicroPoses();
   const playGreeting = () => {
+    poses.trigger('wave');
     behavior.onUserTap();
     crossfadeTo(waveAction, 0.32);
   };
@@ -226,10 +236,13 @@ export async function loadYuiVrmController(
     mixer.removeEventListener('finished', onFinished);
     mixer.stopAllAction();
     mixer.uncacheRoot(vrm.scene);
+    rig.dispose();
     VRMUtils.deepDispose(vrm.scene);
   };
 
   return {
+    poses,
+    wings: true,
     vrm,
     root,
     mixer,
@@ -241,12 +254,15 @@ export async function loadYuiVrmController(
     setLipSyncTarget,
     setSpeechActive,
     getExpressionNames: () => collectExpressionNames(vrm),
-    update(deltaSec: number, _elapsedSec: number, opts = {}) {
+    update(this: YuiVrmController, deltaSec: number, _elapsedSec: number, opts = {}) {
       const dt = Math.min(0.05, Math.max(0.001, deltaSec));
       const camLocal = opts.cameraLocal ?? { x: 0, y: 1.05, z: 2.55 };
 
       // Advance Mixamo animation BEFORE layering subtle head-gaze offset & expressions.
+      rig.restore();
       mixer.update(dt);
+      if (!opts.externalPoseClock) poses.update(dt, true);
+      rig.apply(poses, dt, _elapsedSec, this.wings);
 
       if (opts.applyBehaviorPose !== false) {
         const pose = behavior.update(dt, camLocal, opts.orbMode);
@@ -319,19 +335,25 @@ export async function loadYuiAssetForCompanion(
   controller.root.position.z -= scaledCenter.z;
   controller.root.position.y -= scaledBox.min.y;
 
+  const frameOptions: Parameters<YuiVrmController['update']>[2] = {
+    applyBehaviorPose: true,
+    externalPoseClock: true,
+  };
   const asset: LoadedYuiAsset = {
+    poses: controller.poses,
+    wings: true,
     root: wrapper,
     mixer: controller.mixer,
     name: 'yui_vroid_mobile.vrm (baked)',
     isVrm: true,
     vrmVersion: controller.vrm.meta?.metaVersion === '0' ? '0.x' : '1.0',
     // YuiCompanion owns orbital positioning & passes camera-local gaze target in companion space.
-    onUpdate: (dt, elapsed, camLocal, orbMode) =>
-      controller.update(dt, elapsed, {
-        cameraLocal: camLocal,
-        orbMode,
-        applyBehaviorPose: true,
-      }),
+    onUpdate(dt, elapsed, camLocal, orbMode) {
+      controller.wings = this.wings !== false;
+      frameOptions.cameraLocal = camLocal;
+      frameOptions.orbMode = orbMode;
+      controller.update(dt, elapsed, frameOptions);
+    },
     onInteract: () => controller.playGreeting(),
     dispose: controller.dispose,
   };
@@ -359,6 +381,11 @@ export class YuiVrmStage {
   readonly renderer: THREE.WebGLRenderer;
 
   private readonly opts: YuiVrmStageOptions;
+  private readonly previewFrame = {
+    cameraLocal: new THREE.Vector3(),
+    orbMode: true,
+    applyBehaviorPose: true,
+  };
   private readonly floatGroup = new THREE.Group();
   private readonly disposables: Array<{ dispose: () => void }> = [];
   private controller: YuiVrmController | null = null;
@@ -383,12 +410,12 @@ export class YuiVrmStage {
     this.camera.position.set(0, 1.05, 2.55);
     this.camera.lookAt(0, 0.88, 0);
 
-    const hemi = new THREE.HemisphereLight(0xf3fbff, 0x261d3a, 1.05);
-    const key = new THREE.DirectionalLight(0xfff6eb, 0.95);
+    const hemi = new THREE.HemisphereLight(0xf3fbff, 0x342940, 0.78);
+    const key = new THREE.DirectionalLight(0xfff6eb, 0.88);
     key.position.set(0.6, 1.6, 2.2);
-    const rimCyan = new THREE.DirectionalLight(0x52ecff, 2.1);
+    const rimCyan = new THREE.DirectionalLight(0x74dfff, 0.62);
     rimCyan.position.set(-1.8, 1.25, -1.5);
-    const rimPink = new THREE.DirectionalLight(0xff6ec7, 1.75);
+    const rimPink = new THREE.DirectionalLight(0xffd295, 0.48);
     rimPink.position.set(1.8, 1.15, -1.5);
     this.scene.add(hemi, key, rimCyan, rimPink);
 
@@ -408,7 +435,7 @@ export class YuiVrmStage {
     const ringGeoB = new THREE.RingGeometry(0.47, 0.485, 64);
     ringGeoB.rotateX(-Math.PI / 2);
     const ringMatB = new THREE.MeshBasicMaterial({
-      color: 0xff6ec7,
+      color: 0xffce74,
       transparent: true,
       opacity: 0.34,
       blending: THREE.AdditiveBlending,
@@ -465,11 +492,8 @@ export class YuiVrmStage {
     this.floatGroup.position.y = Math.sin(elapsed * 1.65) * 0.038;
     this.floatGroup.rotation.y = Math.sin(elapsed * 0.55) * 0.08;
 
-    this.controller?.update(delta, elapsed, {
-      cameraLocal: { x: this.camera.position.x, y: this.camera.position.y, z: this.camera.position.z },
-      orbMode: true,
-      applyBehaviorPose: true,
-    });
+    this.previewFrame.cameraLocal.copy(this.camera.position);
+    this.controller?.update(delta, elapsed, this.previewFrame);
     this.renderer.render(this.scene, this.camera);
   };
 
@@ -478,9 +502,16 @@ export class YuiVrmStage {
     const h = Math.max(1, Math.round(height));
     this.renderer.setSize(w, h, false);
     this.camera.aspect = w / h;
+    const distance = Math.max(3.8, 2.62 / this.camera.aspect);
+    this.camera.position.set(0, 1.13, distance);
+    this.camera.lookAt(0, 0.78, 0);
+    this.camera.setViewOffset(w, h, 0, h * 0.073, w, h);
     this.camera.updateProjectionMatrix();
   }
 
+  showWings(enabled: boolean) {
+    if (this.controller) this.controller.wings = enabled;
+  }
   playGreeting(): void {
     this.controller?.playGreeting();
   }

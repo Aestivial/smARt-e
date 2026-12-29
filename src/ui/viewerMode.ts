@@ -176,6 +176,7 @@ export function mountViewerMode(
   const initState = store.getState();
   syncUiTheme(initState.styleId);
 
+  const frameTelemetry = {} as Parameters<HoloScene['update']>[2];
   const holoScene = new HoloScene(renderer, viewerMaxDpr);
   // Soft AR lighting rig so Yui (placeholder pixie & VRoid Studio .vrm/.glb) renders crisply in WebXR.
   const yuiHemiLight = new THREE.HemisphereLight(0xf6fbff, 0x2e4258, 1.2);
@@ -183,6 +184,7 @@ export function mountViewerMode(
   yuiKeyLight.position.set(0.4, 1.1, 0.8);
   holoScene.scene.add(yuiHemiLight, yuiKeyLight);
   holoScene.syncState(initState);
+  holoScene.prewarm(camera);
   holoScene.setTableVisible(false);
 
   void loadYuiModelFromDb().then(async (rec) => {
@@ -462,6 +464,7 @@ export function mountViewerMode(
 
         const w = store.getState().widgets.find((item) => item.id === hit.widgetId);
         if (!w) continue;
+        holoScene.triggerYuiEmotion('curious');
         store.selectWidget(hit.widgetId);
         holoScene.triggerTapFeedback(hit.widgetId);
         soundFx.play('tap');
@@ -814,6 +817,8 @@ export function mountViewerMode(
       syncStatus: sync.getStatus(),
       yuiModelName: holoScene.getYuiModelName(),
       hasCustomYui: holoScene.hasCustomYuiModel(),
+      wings: holoScene.wingsEnabled,
+      diagnostics: holoScene.diagnostics,
       handsSupported: true,
       handsActive: handsEnabled,
       handsStatusText,
@@ -880,6 +885,9 @@ export function mountViewerMode(
             const msg = err instanceof Error ? err.message : 'Unable to load Mixamo Yui';
             showToast(msg, 2800);
           });
+      },
+      onWings(enabled) {
+        holoScene.setWings(enabled);
       },
       onResetYui() {
         holoScene.setYuiModel(null);
@@ -1096,7 +1104,7 @@ export function mountViewerMode(
     dragMoved = false;
 
     store.selectWidget(hit.widgetId);
-    holoScene.triggerTapFeedback(hit.widgetId);
+    holoScene.tapWidget(hit.widgetId);
     soundFx.play('tap');
     haptic(14);
     overlayEl.setPointerCapture?.(ev.pointerId);
@@ -1307,6 +1315,8 @@ export function mountViewerMode(
         // Live lightweight diagnostics update inside System tab without thrashing DOM.
         if (dockOpen && activeTab === 'system' && nowMs - lastDiagUpdateMs > 260) {
           lastDiagUpdateMs = nowMs;
+      const quality = dockEl.querySelector('#cc-quality');
+      if (quality) quality.textContent = holoScene.diagnostics;
           const diagEl = dockEl.querySelector<HTMLElement>('#cc-hand-diag');
           if (diagEl) diagEl.textContent = getHandDiagText();
           const previewEl = dockEl.querySelector<HTMLCanvasElement>('#cc-cam-preview');
@@ -1328,18 +1338,12 @@ export function mountViewerMode(
           }
         }
 
-        const telemetry = holoScene.update(
-          dt,
-          elapsedSec,
-          {
-            trackingState: tracking.state,
-            visibleTags: 0,
-            confidence: tracking.confidence,
-            cameraDistanceM: tracking.cameraDistanceM,
-            peerStatus: sync.getStatus(),
-          },
-          getActiveCamera(),
-        );
+        frameTelemetry.trackingState = tracking.state;
+        frameTelemetry.visibleTags = 0;
+        frameTelemetry.confidence = tracking.confidence;
+        frameTelemetry.cameraDistanceM = tracking.cameraDistanceM;
+        frameTelemetry.peerStatus = sync.getStatus();
+        const telemetry = holoScene.update(dt, elapsedSec, frameTelemetry, getActiveCamera());
         liveFps = telemetry.fps;
       }
     }

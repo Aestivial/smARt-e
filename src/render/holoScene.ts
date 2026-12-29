@@ -1,3 +1,6 @@
+import { SaoAmbientFx, CrystalPulse } from './widgets/saoAmbientFx';
+import { QualityGovernor } from './qualityGovernor';
+import type { YuiEmotion } from './yuiMicroPoses';
 import * as THREE from 'three';
 import { getDeckEligibleWidgets } from '../core/store';
 import type { HologramWidget, LayoutMode, SceneState, StyleConfig, TelemetrySnapshot } from '../core/types';
@@ -89,7 +92,12 @@ export function collectWidgetHitMeshes(widgetLayer: THREE.Object3D): THREE.Objec
   for (const slot of widgetLayer.children) {
     if (!slot.visible) continue;
     slot.traverse((obj) => {
-      if (obj.userData?.widgetHit === true && obj.visible) {
+      if (
+        obj instanceof THREE.Mesh &&
+        obj.userData.widgetHit === true &&
+        !obj.userData.resizeHandle &&
+        obj.visible
+      ) {
         out.push(obj);
       }
     });
@@ -103,6 +111,7 @@ export interface PickHit {
 }
 
 interface WidgetSlot {
+  cuts: THREE.ShaderMaterial[];
   inst: WidgetInstance;
   slot: THREE.Group;
   handlesGroup: THREE.Group;
@@ -217,6 +226,7 @@ function buildCornerHandles(
     const hit = new THREE.Mesh(hitGeo, hitMat);
     hit.userData.widgetId = widgetId;
     hit.userData.resizeHandle = true;
+    hit.userData.widgetHit = true;
     hit.renderOrder = 11;
 
     corner.add(glowH, glowV, hArm, vArm, hit);
@@ -277,8 +287,48 @@ export class HoloScene {
   private activeHandleWidgetId: string | null = null;
 
   // Adaptive quality governor state.
-  private fpsWindow: number[] = [];
-  private fps = 60;
+  private readonly quality = new QualityGovernor();
+  private readonly ambient = new SaoAmbientFx();
+  private readonly pulses = [new CrystalPulse(), new CrystalPulse(), new CrystalPulse()];
+  private pulseIndex = 0;
+  private themeAge = 1;
+  private readonly motion = window.matchMedia('(prefers-reduced-motion: reduce)');
+  // Frame-local data. Consumers copy any values they need to retain.
+  private readonly snapshot = {} as TelemetrySnapshot;
+  private cachedStyle?: StyleConfig;
+  private readonly cleanup = new AbortController();
+  private readonly observer?: ResizeObserver;
+  private bounds?: DOMRect;
+  private invalidate = () => {
+    this.bounds = undefined;
+  };
+  private canvasBounds() {
+    return (this.bounds ??= this.renderer.domElement.getBoundingClientRect());
+  }
+  private slotsList: WidgetSlot[] = [];
+  private warmed = false;
+  private pendingDpr = false;
+  prewarm(camera: THREE.Camera) {
+    if (this.warmed || !this.renderer.compileAsync) return;
+    this.warmed = true;
+    for (const pulse of this.pulses) pulse.prepare(this.tableRoot);
+    void this.renderer.compileAsync(this.scene, camera).catch(() => {
+      this.warmed = false;
+    });
+  }
+  get diagnostics() {
+    return this.quality.tier.label + ' · ' + this.renderer.info.render.calls + ' draws';
+  }
+  get wingsEnabled() {
+    return this.yui.wings;
+  }
+  setWings(on: boolean) {
+    this.yui.wings = on;
+  }
+  triggerYuiEmotion(key: YuiEmotion) {
+    this.yui.emotion(key);
+  }
+
   private currentDpr = 1.25;
   private maxDpr = 1.5;
 
@@ -348,12 +398,17 @@ export class HoloScene {
     this.themeWaveMesh.renderOrder = 8;
     this.tableRoot.add(this.themeWaveMesh);
 
+    this.tableRoot.add(this.ambient.mesh);
+    this.observer = typeof ResizeObserver === 'undefined' ? undefined : new ResizeObserver(this.invalidate);
+    this.observer?.observe(renderer.domElement);
+    window.addEventListener('resize', this.invalidate, { signal: this.cleanup.signal });
+    window.addEventListener('scroll', this.invalidate, { capture: true, signal: this.cleanup.signal });
     this.probeBattery();
   }
 
   private probeBattery(): void {
     const nav = navigator as Navigator & {
-      getBattery?: () => Promise<{ level: number; addEventListener: (ev: string, fn: () => void) => void }>;
+      getBattery?: () => Promise<{ level: number; addEventListener: EventTarget['addEventListener'] }>;
     };
     if (typeof nav.getBattery !== 'function') return;
     nav
@@ -363,7 +418,7 @@ export class HoloScene {
           this.batteryPct = Math.round(bat.level * 100);
         };
         update();
-        bat.addEventListener('levelchange', update);
+        bat.addEventListener('levelchange', update, { signal: this.cleanup.signal });
       })
       .catch(() => undefined);
   }
@@ -384,14 +439,30 @@ export class HoloScene {
     }
   }
 
+  private lastPulse = -1;
+  private tapId = '';
+  private tapTime = -1;
+  tapWidget(widgetId: string) {
+    const now = performance.now();
+    if (this.tapId === widgetId && now - this.tapTime < 360) this.triggerYuiEmotion('curious');
+    this.tapId = widgetId;
+    this.tapTime = now;
+    this.triggerTapFeedback(widgetId);
+  }
+
   triggerTapFeedback(widgetId: string): void {
     const entry = this.slots.get(widgetId);
     if (!entry) return;
+    if (!this.motion.matches && this.selectedId === widgetId && this.lastPulse !== this.lastElapsedSec) {
+      this.pulses[this.pulseIndex++ % this.pulses.length].play(entry.inst.group);
+      this.lastPulse = this.lastElapsedSec;
+    }
     entry.popTimer = 0.28;
     entry.localFlash = 0.9;
   }
 
   triggerLockPulse(): void {
+    this.triggerYuiEmotion('celebrate');
     this.lockPulseProgress = 0;
     this.lockPulseMesh.visible = true;
     this.flickFlash = 0.75;
@@ -427,6 +498,8 @@ export class HoloScene {
   }
 
   triggerThemeWave(): void {
+    if (this.motion.matches) return;
+    this.themeAge = 0;
     const effStyle = this.getEffectiveStyle();
     this.themeWaveMat.uniforms.uPrimaryColor.value.set(effStyle.primaryHex);
     this.themeWaveMat.uniforms.uSecondaryColor.value.set(effStyle.secondaryHex);
@@ -470,7 +543,7 @@ export class HoloScene {
 
   getWidgetScreenCenter(widgetId: string, camera: THREE.Camera): { x: number; y: number } | null {
     if (widgetId === ORB_WIDGET_ID) {
-      const rect = this.renderer.domElement.getBoundingClientRect();
+      const rect = this.canvasBounds();
       if (rect.width <= 0 || rect.height <= 0) return null;
       this.tableRoot.updateMatrixWorld(true);
       this.orbCore.group.getWorldPosition(this.tmpProj);
@@ -482,7 +555,7 @@ export class HoloScene {
     }
     const entry = this.slots.get(widgetId);
     if (!entry) return null;
-    const rect = this.renderer.domElement.getBoundingClientRect();
+    const rect = this.canvasBounds();
     if (rect.width <= 0 || rect.height <= 0) return null;
 
     this.tableRoot.updateMatrixWorld(true);
@@ -497,17 +570,20 @@ export class HoloScene {
 
   getEffectiveStyle(): StyleConfig {
     if (!this.ultraBloomBoost) return this.currentStyle;
-    return {
+    return (this.cachedStyle ??= {
       ...this.currentStyle,
       glowIntensity: this.currentStyle.glowIntensity * 1.32,
       streakStrength: Math.min(1.0, this.currentStyle.streakStrength * 1.22),
       gridOpacity: Math.min(0.75, this.currentStyle.gridOpacity * 1.22),
-    };
+    });
   }
 
   syncState(state: SceneState): void {
+    if (this.currentStyle.id !== state.styleId || this.ultraBloomBoost !== state.ultraBloom)
+      this.cachedStyle = undefined;
     this.currentStyle = STYLE_PRESETS[state.styleId] ?? STYLE_PRESETS.sao;
     this.ultraBloomBoost = state.ultraBloom;
+    const selectionChanged = this.selectedId !== state.selectedWidgetId;
     this.selectedId = state.selectedWidgetId;
     this.yuiEnabled = state.yuiEnabled;
     const effStyle = this.getEffectiveStyle();
@@ -523,8 +599,9 @@ export class HoloScene {
       this.orbInitialized = true;
       this.orbVisibility = keepOrbFixed ? 1.0 : 0.0;
     } else if (orbChanged) {
+      if (!this.orbMode) this.triggerYuiEmotion('celebrate');
       this.orbTransitionElapsed = 0;
-      this.orbCore.triggerShockwave(this.orbMode ? 'converge' : 'diverge');
+      if (!this.motion.matches) this.orbCore.triggerShockwave(this.orbMode ? 'converge' : 'diverge');
       this.flickFlash = Math.max(this.flickFlash, this.orbMode ? 0.45 : 0.85);
     }
 
@@ -542,8 +619,7 @@ export class HoloScene {
     this.yui.applyStyle(effStyle);
 
     const eligible = getDeckEligibleWidgets(state.widgets);
-    const activeDeckWidget =
-      eligible.length > 0 ? eligible[state.deckIndex % eligible.length] : null;
+    const activeDeckWidget = eligible.length > 0 ? eligible[state.deckIndex % eligible.length] : null;
 
     const liveIds = new Set<string>();
     let topologyChanged = false;
@@ -567,7 +643,14 @@ export class HoloScene {
         slot.rotation.y = w.rotationY;
         slot.scale.setScalar(initP > 0.9 ? 0.001 : w.scale);
         this.widgetLayer.add(slot);
+        const cuts: THREE.ShaderMaterial[] = [];
+        inst.group.traverse((node) => {
+          const mat = (node as THREE.Mesh).material;
+          if (mat instanceof THREE.ShaderMaterial && mat.uniforms.uDissolve && !cuts.includes(mat))
+            cuts.push(mat);
+        });
         entry = {
+          cuts,
           inst,
           slot,
           handlesGroup: handles.group,
@@ -621,18 +704,13 @@ export class HoloScene {
         entry.targetRotY = w.rotationY;
         entry.targetScale = w.scale;
         // In Sword Art Online primary theme, the fixed central Orb replaces the Stark arc-core-main slot.
-        entry.visibleTarget =
-          this.currentStyle.id === 'sao' && w.id === 'arc-core-main' ? false : w.visible;
+        entry.visibleTarget = this.currentStyle.id === 'sao' && w.id === 'arc-core-main' ? false : w.visible;
       }
 
       const isSelected = this.selectedId === w.id;
       entry.inst.setSelected(isSelected, effStyle);
       entry.handlesGroup.visible =
-        isSelected &&
-        !this.orbMode &&
-        this.layoutMode === 'table' &&
-        w.type !== 'radar-grid' &&
-        w.visible;
+        isSelected && !this.orbMode && this.layoutMode === 'table' && w.type !== 'radar-grid' && w.visible;
     }
 
     for (const [id, entry] of this.slots) {
@@ -645,8 +723,21 @@ export class HoloScene {
       }
     }
 
+    if (selectionChanged && this.selectedId && !this.motion.matches) {
+      const target = this.slots.get(this.selectedId);
+      this.lastPulse = this.lastElapsedSec;
+      if (target) this.pulses[this.pulseIndex++ % this.pulses.length].play(target.inst.group);
+    }
     if (topologyChanged || orbChanged) {
+      const needed = Math.max(1, this.slots.size) * TETHER_CURVE_SEGS * 6;
+      if (this.tetherPts.length < needed) {
+        if (this.tetherPts.length) this.tetherGeo.dispose();
+        this.tetherPts = new Float32Array(needed);
+        this.tetherGeo.setAttribute('position', new THREE.BufferAttribute(this.tetherPts, 3));
+      }
+
       this.recomputeStaggerIndices();
+      this.slotsList = Array.from(this.slots.values());
     }
   }
 
@@ -657,16 +748,10 @@ export class HoloScene {
     }
 
     const orbLocalY = ORB_CENTER_Y / Math.max(0.2, this.tableScale);
-    const maxSegmentsPerSlot = TETHER_CURVE_SEGS;
-    const needed = Math.max(1, this.slots.size) * maxSegmentsPerSlot * 6;
-    if (this.tetherPts.length < needed) {
-      this.tetherPts = new Float32Array(needed);
-      this.tetherGeo.setAttribute('position', new THREE.BufferAttribute(this.tetherPts, 3));
-    }
 
     let cursor = 0;
     let maxFlight = 0;
-    for (const entry of this.slots.values()) {
+    for (const entry of this.slotsList) {
       if (!entry.slot.visible || !entry.visibleTarget) continue;
 
       const p = entry.convergeP;
@@ -744,7 +829,7 @@ export class HoloScene {
     this.tetherLayer.visible = hasLines;
     if (!hasLines) return;
 
-    const baseOpacity = this.ultraBloomBoost ? 0.40 : 0.25;
+    const baseOpacity = this.ultraBloomBoost ? 0.4 : 0.25;
     this.tetherMat.opacity = (baseOpacity + maxFlight * 0.42) * this.reveal;
     const attr = this.tetherGeo.getAttribute('position') as THREE.BufferAttribute | undefined;
     if (attr) {
@@ -765,7 +850,7 @@ export class HoloScene {
 
   pickTargetAt(clientX: number, clientY: number, camera: THREE.Camera): PickHit | null {
     if (this.reveal < 0.15 || !this.tableRoot.visible) return null;
-    const rect = this.renderer.domElement.getBoundingClientRect();
+    const rect = this.canvasBounds();
     if (rect.width <= 0 || rect.height <= 0) return null;
     this.ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     this.ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
@@ -843,7 +928,7 @@ export class HoloScene {
     camera: THREE.Camera,
     dragY: number,
   ): { x: number; z: number } | null {
-    const rect = this.renderer.domElement.getBoundingClientRect();
+    const rect = this.canvasBounds();
     if (rect.width <= 0 || rect.height <= 0) return null;
     this.ndc.x = ((clientX - rect.left) / rect.width) * 2 - 1;
     this.ndc.y = -((clientY - rect.top) / rect.height) * 2 + 1;
@@ -868,25 +953,21 @@ export class HoloScene {
     partialTelemetry: Omit<TelemetrySnapshot, 'fps' | 'batteryPct' | 'drawCalls' | 'dpr'>,
     activeCamera?: THREE.Camera,
   ): TelemetrySnapshot {
-    if (dt > 0 && dt < 0.5) {
-      this.fpsWindow.push(1 / dt);
-      if (this.fpsWindow.length > 30) this.fpsWindow.shift();
-      if (this.fpsWindow.length === 30) {
-        const avg = this.fpsWindow.reduce((a, b) => a + b, 0) / 30;
-        this.fps = Math.round(avg);
-        if (avg < 36 && this.currentDpr > 0.85) {
-          this.currentDpr = Math.max(0.85, this.currentDpr - 0.15);
-          this.renderer.setPixelRatio(this.currentDpr);
-        } else if (avg > 55 && this.currentDpr < Math.min(window.devicePixelRatio || 1, this.maxDpr)) {
-          this.currentDpr = Math.min(this.maxDpr, window.devicePixelRatio || 1, this.currentDpr + 0.08);
-          this.renderer.setPixelRatio(this.currentDpr);
-        }
-      }
+    const reduced = this.motion.matches;
+    const changed = this.quality.sample(dt);
+    const tier = this.quality.tier;
+    if (changed) this.pendingDpr = true;
+    if (!this.renderer.xr.isPresenting && this.pendingDpr) {
+      this.pendingDpr = false;
+      this.currentDpr = Math.max(0.8, Math.min(window.devicePixelRatio || 1, this.maxDpr) * tier.scale);
+      this.renderer.setPixelRatio(this.currentDpr);
     }
-
-    // Smooth horizontal streak reveal (boot ~0.42s, power-off shred ~0.26s).
+    this.themeAge = Math.min(1, this.themeAge + dt / 0.45);
+    const themeCut = reduced || this.themeAge >= 1 ? 0 : Math.sin(Math.PI * this.themeAge) * 0.54;
+    for (const pulse of this.pulses) pulse.step(reduced ? 1 : dt);
     const revealTarget = this.powered ? 1.0 : 0.0;
-    const revealRate = this.powered ? 2.4 : 3.8;
+    if (reduced) this.reveal = revealTarget;
+    const revealRate = 1 / 0.45;
     if (this.reveal < revealTarget) {
       this.reveal = Math.min(revealTarget, this.reveal + dt * revealRate);
     } else if (this.reveal > revealTarget) {
@@ -929,20 +1010,18 @@ export class HoloScene {
       this.themeWaveMesh.visible = false;
     }
 
-    const telemetry: TelemetrySnapshot = {
-      ...partialTelemetry,
-      fps: this.fps,
-      batteryPct: this.batteryPct,
-      drawCalls: this.renderer.info.render.calls,
-      dpr: Number(this.currentDpr.toFixed(2)),
-    };
+    const telemetry = Object.assign(this.snapshot, partialTelemetry);
+    telemetry.fps = this.quality.fps;
+    telemetry.batteryPct = this.batteryPct;
+    telemetry.drawCalls = this.renderer.info.render.calls;
+    telemetry.dpr = Math.round(this.currentDpr * 100) / 100;
 
     const effStyle = this.getEffectiveStyle();
     const springT = 1 - Math.exp(-dt * 12.5);
     const orbLocalY = ORB_CENTER_Y / Math.max(0.2, this.tableScale);
     this.tmpOrbCenter.set(0, orbLocalY, 0);
 
-    for (const entry of this.slots.values()) {
+    for (const entry of this.slotsList) {
       // 1) Update smooth open-state pose.
       entry.openPos.lerp(entry.targetPos, springT);
       entry.openScale = THREE.MathUtils.lerp(entry.openScale, entry.targetScale, springT);
@@ -954,11 +1033,12 @@ export class HoloScene {
 
       // 2) Advance staggered converge/diverge progress (0 = open, 1 = collapsed into orb).
       const delay = (this.orbMode ? entry.convergeDelayIdx : entry.divergeDelayIdx) * 0.04;
-      if (this.orbTransitionElapsed >= delay) {
+      if (reduced) entry.convergeP = Number(this.orbMode);
+      else if (this.orbTransitionElapsed >= delay) {
         if (this.orbMode && entry.convergeP < 1.0) {
           entry.convergeP = Math.min(1.0, entry.convergeP + dt / 0.42);
         } else if (!this.orbMode && entry.convergeP > 0.0) {
-          entry.convergeP = Math.max(0.0, entry.convergeP - dt / 0.50);
+          entry.convergeP = Math.max(0.0, entry.convergeP - dt / 0.5);
         }
       }
 
@@ -1050,6 +1130,8 @@ export class HoloScene {
         );
         // Reset inner group scale before update so popMult never compounds across frames on panels.
         entry.inst.group.scale.setScalar(1.0);
+        const cut = Math.max(themeCut, p, 1 - this.reveal);
+        for (const mat of entry.cuts) mat.uniforms.uDissolve.value = cut;
         entry.inst.update(dt, elapsedSec, effStyle, telemetry, this.reveal, cardFlash);
         const currentInner = entry.inst.group.scale.x;
         entry.inst.group.scale.setScalar(Math.max(0.001, currentInner * popMult));
@@ -1057,18 +1139,34 @@ export class HoloScene {
     }
 
     this.orbCore.update(dt, elapsedSec, this.orbVisibility, this.reveal, effStyle);
+    this.ambient.mesh.position.y = ORB_CENTER_Y;
+    this.ambient.update(
+      dt,
+      elapsedSec,
+      this.orbMode,
+      effStyle.id === 'sao',
+      this.reveal,
+      reduced ? 0 : tier.crystals,
+    );
+    this.yui.interval = tier.interval;
+    this.yui.reduced = reduced;
     this.yui.update(dt, elapsedSec, this.yuiEnabled, this.reveal, this.orbMode, effStyle, activeCamera);
     this.updateTethers();
     return telemetry;
   }
 
   dispose(): void {
-    for (const entry of this.slots.values()) {
+    for (const entry of this.slotsList) {
       this.widgetLayer.remove(entry.slot);
       entry.inst.dispose();
       for (const d of entry.handleDisposables) d.dispose();
     }
     this.slots.clear();
+    this.slotsList.length = 0;
+    this.observer?.disconnect();
+    this.cleanup.abort();
+    this.ambient.dispose();
+    for (const pulse of this.pulses) pulse.dispose();
     this.orbCore.dispose();
     this.yui.dispose();
     this.handOccluder.dispose();

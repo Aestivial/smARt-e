@@ -4,10 +4,6 @@ import { SyncTransport } from './core/sync';
 import type { StylePresetId } from './core/types';
 import { mountBaseMode, type ModeController } from './ui/baseMode';
 import { ICONS, renderStyleChips, syncUiTheme } from './ui/controlsHelper';
-import { mountSimulatorMode } from './ui/simulatorMode';
-import { mountViewerMode } from './ui/viewerMode';
-import { mountYuiPreviewMode } from './ui/yuiPreviewMode';
-
 const appEl = document.querySelector<HTMLDivElement>('#app')!;
 const store = new HoloStore();
 syncUiTheme(store.getState().styleId);
@@ -149,7 +145,9 @@ function mountHomeMode(): ModeController {
   return { dispose() {} };
 }
 
-function renderRoute(): void {
+let generation = 0;
+async function renderRoute(): Promise<void> {
+  const request = ++generation;
   currentMode?.dispose();
   currentMode = null;
 
@@ -160,15 +158,32 @@ function renderRoute(): void {
   if (hash.startsWith('#base')) {
     currentMode = mountBaseMode(appEl, store, sync, navigate);
   } else if (hash.startsWith('#view')) {
+    appEl.textContent = 'Loading…';
+    const { mountViewerMode } = await import('./ui/viewerMode');
+    if (request !== generation) return;
     currentMode = mountViewerMode(appEl, store, sync, navigate, room);
   } else if (hash.startsWith('#sim')) {
+    appEl.textContent = 'Loading…';
+    const { mountSimulatorMode } = await import('./ui/simulatorMode');
+    if (request !== generation) return;
     currentMode = mountSimulatorMode(appEl, store, sync, navigate);
   } else if (hash.startsWith('#yui')) {
+    appEl.textContent = 'Loading…';
+    const { mountYuiPreviewMode } = await import('./ui/yuiPreviewMode');
+    if (request !== generation) return;
     currentMode = mountYuiPreviewMode(appEl, navigate);
   } else {
     currentMode = mountHomeMode();
   }
 }
 
-window.addEventListener('hashchange', renderRoute);
-renderRoute();
+function navigateToRoute() {
+  const request = generation + 1;
+  void renderRoute().catch((error) => {
+    if (request !== generation) return;
+    console.error(error);
+    appEl.innerHTML = '<a href="#home">Could not open the stage. Return home</a>';
+  });
+}
+window.addEventListener('hashchange', navigateToRoute);
+navigateToRoute();

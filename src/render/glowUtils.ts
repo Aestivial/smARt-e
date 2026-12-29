@@ -1,5 +1,6 @@
 import * as THREE from 'three';
 
+let glowUsers = 0;
 let cachedGlowTex: THREE.CanvasTexture | null = null;
 
 /**
@@ -37,6 +38,15 @@ export function createGlowSprite(colorHex: string, scale: number, opacity = 0.65
     depthWrite: false,
     blending: THREE.AdditiveBlending,
   });
+  glowUsers++;
+  const release = () => {
+    mat.removeEventListener('dispose', release);
+    if (--glowUsers === 0) {
+      cachedGlowTex?.dispose();
+      cachedGlowTex = null;
+    }
+  };
+  mat.addEventListener('dispose', release);
   const sprite = new THREE.Sprite(mat);
   sprite.scale.set(scale, scale, 1);
   return sprite;

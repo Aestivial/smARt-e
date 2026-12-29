@@ -1,5 +1,5 @@
 /* ==========================================================================
-   smARt-e · Spatial Obsidian Glass Design System
+   smARt-e Â· Spatial Obsidian Glass Design System
    Tuned for WebXR passthrough legibility, tight contrast, and crisp motion.
    ========================================================================== */
 
@@ -20,9 +20,11 @@
 
   --glass-blur: blur(20px) saturate(150%);
   --glass-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.13),
+    inset 0 1px 0 rgba(246, 252, 255, 0.28),
+    inset 0 0 0 1px rgba(183, 233, 255, 0.055),
     inset 0 -1px 0 rgba(0, 0, 0, 0.28),
-    0 20px 50px rgba(0, 0, 0, 0.54);
+    0 6px 16px rgba(2, 7, 17, .22),
+    0 22px 58px rgba(0, 0, 0, .38);
   --pill-shadow:
     inset 0 1px 0 rgba(255, 255, 255, 0.14),
     0 8px 24px rgba(0, 0, 0, 0.42);
@@ -1895,4 +1897,99 @@ a:focus-visible {
   .lock-cta:active {
     transform: none !important;
   }
+}
+
+/* Keep the AR controls readable against sky as well as the simulator desk. */
+.hud-pill:focus-visible, .switch-btn:focus-visible, .hud-btn:focus-visible {
+  outline: 2px solid var(--holo-secondary);
+  outline-offset: 3px;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .hud-pill, .hud-btn, .switch-btn {
+    transition: background-color 160ms, border-color 160ms, color 160ms, transform 140ms;
+  }
+  .hud-pill:active, .hud-btn:active { transform: scale(.965); }
+}
+@media (max-width: 420px) {
+  .hud-pill { min-width: 40px; min-height: 42px; }
+  .toggle-row { gap: 12px; }
+}
+@media (prefers-reduced-transparency: reduce) {
+  :root { --surface-glass: #0b101c; --surface-glass-strong: #090d17; --glass-blur: none; }
+}
+
+.yui-stage {
+  background:
+    radial-gradient(ellipse 36% 58% at 50% 38%, #22476380, transparent),
+    radial-gradient(ellipse 70% 48% at 50% 76%, #18374a70, transparent),
+    linear-gradient(163deg,#091627,#040914 72%);
+  isolation: isolate;
+}
+.aureole {
+  position: absolute;
+  width: min(66vh,90vw);
+  aspect-ratio: 1;
+  top: 40%;
+  left: 50%;
+  transform: translate(-50%,-50%);
+  border: 1px solid #97e8ff3b;
+  border-radius: 50%;
+  box-shadow: 0 0 64px #6ae3ff0c, inset 0 0 50px #56ceff0b;
+  pointer-events: none;
+}
+.aureole::before, .aureole::after {
+  content: '';
+  position: absolute;
+  inset: 3%;
+  border-radius: 50%;
+  background: repeating-conic-gradient(#a5e8ff70 0deg .35deg, transparent .35deg 3deg);
+  mask-image: radial-gradient(closest-side,transparent 97%,black 97.5%);
+}
+.aureole::after {
+  inset: -4%;
+  background: conic-gradient(transparent 5%, #ffda83 16%,transparent 16.1% 55%, #ffda83 66%, transparent 66.1%);
+  mask-image: radial-gradient(closest-side,transparent 99%,black 99.5%);
+}
+.aureole i {
+  position:absolute;
+  left:calc(50% - 4px);
+  top:-4px;
+  width:8px;height:8px;
+  background:#fff2bd;
+  box-shadow:0 0 16px #ffc75c;
+  transform:rotate(45deg);
+}
+.aureole i:nth-child(2){top:auto;bottom:-4px}
+.aureole i:nth-child(3){left:-4px;top:calc(50% - 4px)}
+.aureole i:nth-child(4){left:auto;right:-4px;top:calc(50% - 4px)}
+@media (prefers-reduced-motion:no-preference){
+  .aureole::after { animation: yui-orbit 48s linear infinite }
+  @keyframes yui-orbit { to { transform:rotate(360deg) } }
+}
+.yui-stage .yui-console {
+  width:min(552px,calc(100vw - 28px));
+  bottom:max(16px,env(safe-area-inset-bottom));
+  padding:12px;
+  border-radius:22px;
+  gap:10px;
+  pointer-events:auto;
+}
+.yui-actions, .yui-weight, #yui-expr-chips {
+  display:flex;align-items:center;gap:6px;width:100%;
+}
+.yui-actions .hud-btn { flex:1; min-height:36px; }
+.yui-actions [aria-pressed=true] {color:#ffe2a1;border-color:#ffd38488;background:#ffc86414}
+#yui-expr-chips { overflow-x:auto;scrollbar-width:thin; }
+#yui-expr-chips button {flex:1;text-transform:capitalize}
+.yui-weight { padding:0 6px;gap:14px;letter-spacing:.09em;text-transform:uppercase;font-size:10px; }
+.yui-weight input {flex:1;min-width:0}
+@media(max-width:560px){
+  .yui-stage .top-bar { flex-wrap:nowrap;flex-direction:row;align-items:center; }
+  .yui-stage .status-group { min-width:0;overflow:hidden; }
+  .yui-stage #yui-status-text {white-space:nowrap;text-overflow:ellipsis;overflow:hidden}
+}
+
+@media(max-width:560px) and (min-height:700px) {
+  #yui-expr-chips { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); }
+  #yui-expr-chips .hud-btn { padding-inline:2px; min-height:33px; font-size:11px; }
 }

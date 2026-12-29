@@ -121,18 +121,19 @@ export function mountSimulatorMode(
   renderer.outputColorSpace = THREE.SRGBColorSpace;
 
   const camera = new THREE.PerspectiveCamera(44, window.innerWidth / Math.max(1, window.innerHeight), 0.02, 20);
-  camera.position.set(0.46, 0.5, 1.24);
+  camera.position.set(0.045, 0.64, 0.82);
 
   const controls = new OrbitControls(camera, canvasEl);
   controls.enableDamping = true;
   controls.dampingFactor = 0.07;
-  controls.target.set(0.25, 0.105, -0.06);
+  controls.target.set(0, 0.115, -0.035);
   controls.minDistance = 0.24;
   controls.maxDistance = 2.6;
   controls.maxPolarAngle = Math.PI * 0.49;
 
   const initState = store.getState();
   const initStyle = syncUiTheme(initState.styleId);
+  const frameTelemetry = {} as Parameters<HoloScene['update']>[2];
   const holoScene = new HoloScene(renderer, 1.75);
   holoScene.syncState(initState);
   const simProvider = new SimulatorProvider(() => camera.position);
@@ -198,10 +199,10 @@ export function mountSimulatorMode(
   deskMesh.position.y = -0.009;
   deskGroup.add(deskMesh);
 
-  const amb = new THREE.AmbientLight(0x90b8df, 0.85);
-  const keyLight = new THREE.PointLight(initStyle.primaryHex, 0.92, 2.5);
+  const amb = new THREE.AmbientLight(0xc0d6f8, 0.98);
+  const keyLight = new THREE.PointLight(initStyle.primaryHex, 0.092, 2.5);
   keyLight.position.set(0, 0.35, 0.15);
-  const fillLight = new THREE.PointLight(initStyle.secondaryHex, 0.36, 2.2);
+  const fillLight = new THREE.PointLight(initStyle.secondaryHex, 0.14, 2.2);
   fillLight.position.set(-0.4, 0.28, -0.35);
   deskGroup.add(amb, keyLight, fillLight);
 
@@ -413,6 +414,7 @@ export function mountSimulatorMode(
 
         const w = store.getState().widgets.find((item) => item.id === hit.widgetId);
         if (!w) continue;
+        holoScene.triggerYuiEmotion('curious');
         store.selectWidget(hit.widgetId);
         holoScene.triggerTapFeedback(hit.widgetId);
         soundFx.play('tap');
@@ -648,9 +650,12 @@ export function mountSimulatorMode(
     renderer.setSize(w, h, false);
     handOverlay.resize(w, h);
     camera.aspect = w / h;
+    // Keep the full layout in the initial portrait frustum without changing drag orientation.
+    camera.zoom = Math.min(1, camera.aspect / 1.23);
     camera.updateProjectionMatrix();
   };
   resize();
+  holoScene.prewarm(camera);
   window.addEventListener('resize', resize);
 
   const renderDock = () => {
@@ -677,6 +682,8 @@ export function mountSimulatorMode(
       syncStatus: sync.getStatus(),
       yuiModelName: holoScene.getYuiModelName(),
       hasCustomYui: holoScene.hasCustomYuiModel(),
+      wings: holoScene.wingsEnabled,
+      diagnostics: holoScene.diagnostics,
       handsSupported: true,
       handsActive: handTracker.isActive(),
       handsStatusText,
@@ -720,6 +727,9 @@ export function mountSimulatorMode(
             const msg = err instanceof Error ? err.message : 'Unable to load Mixamo Yui';
             showToast(msg, 2800);
           });
+      },
+      onWings(enabled) {
+        holoScene.setWings(enabled);
       },
       onResetYui() {
         holoScene.setYuiModel(null);
@@ -824,7 +834,7 @@ export function mountSimulatorMode(
       dragPointerId = ev.pointerId;
       controls.enabled = false;
       store.selectWidget(hit.widgetId);
-      holoScene.triggerTapFeedback(hit.widgetId);
+      holoScene.tapWidget(hit.widgetId);
       soundFx.play('tap');
       canvasEl.setPointerCapture?.(ev.pointerId);
 
@@ -983,6 +993,8 @@ export function mountSimulatorMode(
 
     if (dockOpen && activeTab === 'system' && nowMs - lastDiagUpdateMs > 260) {
       lastDiagUpdateMs = nowMs;
+      const quality = dockEl.querySelector('#cc-quality');
+      if (quality) quality.textContent = holoScene.diagnostics;
       const diagEl = dockEl.querySelector<HTMLElement>('#cc-hand-diag');
       if (diagEl) diagEl.textContent = getHandDiagText();
     }
@@ -990,18 +1002,12 @@ export function mountSimulatorMode(
     const tracking = simProvider.update(nowMs);
     holoScene.applyTableMatrix(tracking.tableMatrix);
 
-    const telemetry = holoScene.update(
-      dt,
-      elapsedSec,
-      {
-        trackingState: tracking.state,
-        visibleTags: tracking.visibleTags,
-        confidence: tracking.confidence,
-        cameraDistanceM: tracking.cameraDistanceM,
-        peerStatus: sync.getStatus(),
-      },
-      camera,
-    );
+    frameTelemetry.trackingState = tracking.state;
+    frameTelemetry.visibleTags = tracking.visibleTags;
+    frameTelemetry.confidence = tracking.confidence;
+    frameTelemetry.cameraDistanceM = tracking.cameraDistanceM;
+    frameTelemetry.peerStatus = sync.getStatus();
+    const telemetry = holoScene.update(dt, elapsedSec, frameTelemetry, camera);
     liveFps = telemetry.fps;
 
     statusDot.className = `status-dot ${

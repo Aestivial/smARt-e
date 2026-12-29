@@ -53,6 +53,7 @@ export function createHoloPanel(
     glow: initialStyle?.glowIntensity ?? 1.02,
   });
 
+  glassMat.uniforms.uPearl.value = Number(initialStyle?.id === 'sao');
   const screenMesh = new THREE.Mesh(screenGeo, glassMat);
   screenMesh.userData.widgetHit = true;
   screenMesh.renderOrder = 2;
@@ -100,6 +101,7 @@ export function createHoloPanel(
       glassMat.uniforms.uPrimaryColor.value.set(style.primaryHex);
       glassMat.uniforms.uSecondaryColor.value.set(style.secondaryHex);
       glassMat.uniforms.uGlassTint.value.set(style.glassTintHex);
+      glassMat.uniforms.uPearl.value = Number(style.id === 'sao');
       glassMat.uniforms.uGlassOpacity.value = style.glassOpacity;
       glassMat.uniforms.uStreakStrength.value = style.streakStrength;
       glassMat.uniforms.uGlow.value = style.glowIntensity;
@@ -108,6 +110,7 @@ export function createHoloPanel(
     updateShader(elapsedSec: number, reveal: number, flash: number) {
       glassMat.uniforms.uTime.value = elapsedSec;
       glassMat.uniforms.uReveal.value = reveal;
+      glassMat.uniforms.uSelected.value = Number(selectRing.visible);
       glassMat.uniforms.uFlash.value = flash;
     },
     dispose() {

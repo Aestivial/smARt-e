@@ -182,6 +182,8 @@ export interface ControlCenterOptions {
   fps?: number;
   syncStatus: string;
   yuiModelName?: string;
+  wings?: boolean;
+  diagnostics?: string;
   hasCustomYui?: boolean;
   handsSupported?: boolean;
   handsActive?: boolean;
@@ -240,7 +242,10 @@ export function renderControlCenter(opts: ControlCenterOptions): string {
 
       <div class="control-group">
         <div class="control-label"><span>Yui Character (.vrm / .glb)</span></div>
-        <button class="hud-btn small primary" id="btn-yui-load-mixamo">Load Yui VRM + Mixamo</button>
+        <button class="hud-btn small primary" id="btn-yui-load-mixamo">Load animated Yui</button>
+        <div class="toggle-row"><span class="toggle-name">Iridescent wings</span>
+          <button class="switch-btn" id="btn-wings" role="switch" aria-label="Iridescent wings" aria-checked="${opts.wings !== false}"></button>
+        </div>
         <div class="${opts.hasCustomYui ? 'btn-grid-2' : ''}" style="${opts.hasCustomYui ? '' : 'display:grid'}">
           <button class="hud-btn small" id="btn-yui-upload">Upload .vrm / .glb</button>
           ${opts.hasCustomYui ? '<button class="hud-btn small" id="btn-yui-reset">Reset</button>' : ''}
@@ -367,6 +372,7 @@ export function renderControlCenter(opts: ControlCenterOptions): string {
       ${opts.pairSectionHtml ?? ''}
       ${calibrationHtml}
       ${opts.extraSystemActionsHtml ?? ''}
+      ${opts.diagnostics ? `<div class="toggle-row"><span class="toggle-name">Render quality</span><span class="toggle-desc" id="cc-quality">${escapeHtml(opts.diagnostics)}</span></div>` : ''}
       <div class="sys-stats">
         <div class="sys-stat">
           <span class="sys-stat-val">${opts.fps !== undefined ? `${opts.fps}` : '—'}</span>
@@ -421,6 +427,7 @@ export interface ControlCenterCallbacks {
   onCamRotChange?: (mode: CameraRotMode) => void;
   onUploadYui?: (file: File) => void;
   onLoadMixamoYui?: () => void;
+  onWings?: (enabled: boolean) => void;
   onResetYui?: () => void;
 }
 
@@ -462,6 +469,12 @@ export function bindControlCenterEvents(
     store.toggleYui();
   });
 
+  const wings = container.querySelector('#btn-wings');
+  wings?.addEventListener('click', () => {
+    const enabled = wings.getAttribute('aria-checked') !== 'true';
+    wings.setAttribute('aria-checked', String(enabled));
+    cbs.onWings?.(enabled);
+  });
   const yuiFileInput = container.querySelector<HTMLInputElement>('#input-yui-file');
   container.querySelector('#btn-yui-upload')?.addEventListener('click', () => {
     soundFx.play('tick');

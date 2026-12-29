@@ -1,5 +1,24 @@
 import * as THREE from 'three';
 
+// Shared angular cuts. A uniform fast path skips the cell hash on settled surfaces.
+const crystalCut = /* glsl */ `
+  uniform float uDissolve;
+  vec2 cutMask(vec2 point, float progress) {
+    if(progress>=1.) return vec2(1.,0.);
+    if(progress<=0.) return vec2(0.);
+    vec2 lattice=mat2(.8,.6,-.6,.8)*point*13.;
+    vec2 tile=floor(lattice), f=fract(lattice);
+    float facet=step(f.x,f.y);
+    vec3 h=fract(vec3(tile,facet)*vec3(.1031,.11369,.13787));
+    h+=dot(h,h.yzx+19.19);
+    float jitter=fract((h.x+h.y)*h.z);
+    float edge=min(abs(f.x-f.y),min(min(f.x,f.y),min(1.-f.x,1.-f.y)));
+    float phase=progress*1.18-.08-.54*jitter-.48*clamp(point.x+.5,0.,1.);
+    float glow=(1.-smoothstep(.0,.14,abs(phase)))*(1.-smoothstep(.01,.09,edge));
+    return vec2(smoothstep(-.03,.03,phase),glow);
+  }
+`;
+
 export interface HoloMaterialOptions {
   primaryHex: string;
   secondaryHex: string;
@@ -14,6 +33,7 @@ export function createHoloShaderMaterial(opts: HoloMaterialOptions): THREE.Shade
   return new THREE.ShaderMaterial({
     uniforms: {
       uTime: { value: 0 },
+      uDissolve: { value: 0 },
       uPrimaryColor: { value: new THREE.Color(opts.primaryHex) },
       uSecondaryColor: { value: new THREE.Color(opts.secondaryHex) },
       uBaseAlpha: { value: opts.baseAlpha ?? 0.24 },
@@ -35,6 +55,7 @@ export function createHoloShaderMaterial(opts: HoloMaterialOptions): THREE.Shade
       }
     `,
     fragmentShader: /* glsl */ `
+      ${crystalCut}
       uniform float uTime;
       uniform vec3 uPrimaryColor;
       uniform vec3 uSecondaryColor;
@@ -59,7 +80,8 @@ export function createHoloShaderMaterial(opts: HoloMaterialOptions): THREE.Shade
         col *= (0.76 + fresnel * 1.18) * scan * flicker * uGlow;
 
         float alpha = clamp((uBaseAlpha + fresnel * 0.76) * scan, 0.0, 0.98);
-        gl_FragColor = vec4(col, alpha);
+        vec2 cut=cutMask(vLocalPos.xy*4.,1.-uDissolve);
+        gl_FragColor=vec4(col+cut.y*vec3(1.,.84,.54),min(1.,alpha*cut.x+cut.y));
       }
     `,
     transparent: true,
@@ -92,6 +114,7 @@ export function createGlassPanelMaterial(opts: GlassPanelMaterialOptions): THREE
   return new THREE.ShaderMaterial({
     uniforms: {
       uTime: { value: 0 },
+      uDissolve: { value: 0 },
       uMap: { value: opts.texture },
       uAspect: { value: opts.aspect },
       uPrimaryColor: { value: new THREE.Color(opts.primaryHex) },
@@ -101,6 +124,8 @@ export function createGlassPanelMaterial(opts: GlassPanelMaterialOptions): THREE
       uStreakStrength: { value: opts.streakStrength },
       uGlow: { value: opts.glow ?? 1.04 },
       uReveal: { value: 1.0 },
+      uSelected: { value: 0 },
+      uPearl: { value: 0 },
       uFlash: { value: 0.0 },
     },
     vertexShader: /* glsl */ `
@@ -117,6 +142,7 @@ export function createGlassPanelMaterial(opts: GlassPanelMaterialOptions): THREE
       }
     `,
     fragmentShader: /* glsl */ `
+      ${crystalCut}
       uniform float uTime;
       uniform sampler2D uMap;
       uniform float uAspect;
@@ -127,6 +153,8 @@ export function createGlassPanelMaterial(opts: GlassPanelMaterialOptions): THREE
       uniform float uStreakStrength;
       uniform float uGlow;
       uniform float uReveal;
+      uniform float uSelected;
+      uniform float uPearl;
       uniform float uFlash;
 
       varying vec2 vUv;
@@ -157,15 +185,10 @@ export function createGlassPanelMaterial(opts: GlassPanelMaterialOptions): THREE
         if (shapeMask <= 0.002 && outerGlow <= 0.008) discard;
 
         // Horizontal filament boot/shutdown wipe (left emitter edge -> right).
-        float rowFine = floor(vUv.y * 135.0);
-        float rowCoarse = floor(vUv.y * 28.0);
-        float lag = hash11(rowFine) * 0.18 + hash11(rowCoarse + 7.1) * 0.12;
-        float revealSpan = uReveal * 1.32 - lag;
-        float revealMask = smoothstep(vUv.x - 0.055, vUv.x + 0.012, revealSpan);
-        float waveDist = abs(vUv.x - revealSpan);
-        float wavefront = exp(-waveDist * 32.0) * smoothstep(0.01, 0.18, uReveal) * smoothstep(0.99, 0.80, uReveal);
-        float finalReveal = clamp(revealMask, 0.0, 1.0);
-        if (finalReveal <= 0.005 && wavefront <= 0.02) discard;
+        float px=max(fwidth(sdf),.0001);
+        vec2 cut=cutMask(p,min(uReveal,1.-uDissolve));
+        float finalReveal=cut.x, wavefront=cut.y;
+        if(finalReveal+wavefront<.001) discard;
 
         // View-dependent Fresnel sheen (strictly clamped above 0 to prevent NaN in GLSL ES pow()).
         vec3 n = normalize(vNormalView);
@@ -177,25 +200,29 @@ export function createGlassPanelMaterial(opts: GlassPanelMaterialOptions): THREE
         float streakCoordA = vUv.y * 185.0 + sin(vUv.x * 3.0 + uTime * 0.14) * 0.32;
         float streakCoordB = vUv.y * 62.0 - vUv.x * 3.5;
         float streakWave = max(0.0001, 0.5 + 0.5 * sin(streakCoordA * 6.28318 + hash11(floor(vUv.y * 92.0)) * 6.28));
-        float streakA = pow(streakWave, 5.5);
+        float streakA = pow(max(.0001,streakWave), 5.5);
         float streakB = 0.5 + 0.5 * sin(streakCoordB * 6.28318);
         float emitterFalloff = exp(-vUv.x * 4.4);
-        float tiltOffset = clamp(n.x * 0.35 + 0.42, 0.1, 0.9);
+        float tiltOffset = clamp((n.x-v.x) * 0.55 + 0.50, 0.1, 0.9);
         float dTilt = vUv.x - tiltOffset;
         float sheenBand = exp(-(dTilt * dTilt) * 16.0) * 0.18;
         float brushedStreaks = (streakA * 0.26 + streakB * 0.05) * (0.20 + emitterFalloff * 0.88) * uStreakStrength;
 
         // Crisp double-hairline optical glass bevel (primary edge + subtle inset chamfer).
-        float dRim = sdf + 0.005;
-        float rimLine = exp(-(dRim * dRim) * 28000.0);
-        float dInner = sdf + 0.021;
-        float innerHairline = exp(-(dInner * dInner) * 36000.0) * 0.22;
+        float edgePx=-sdf/px;
+        float rimLine=1.-smoothstep(.12,.92,abs(edgePx-.48));
+        float innerHairline=(1.-smoothstep(.0,.53,abs(edgePx-1.55)))*(.22+.46*fresnel);
+        float dispersion=(1.-smoothstep(.2,1.,abs(edgePx-1.)))*(edgePx-1.);
         float innerBevel = exp(-max(0.0, -sdf) * 34.0) * 0.28;
         float spineGlow = exp(-vUv.x * 18.0) * 0.42;
 
         // Subtle diagonal optical edge color shift (accentuates cyberpunk magenta/cyan & B-Pad amber).
         float diagGrad = smoothstep(0.15, 0.95, vUv.x * 0.65 + (1.0 - vUv.y) * 0.55);
         vec3 rimColor = mix(uPrimaryColor, uSecondaryColor, diagGrad * 0.42);
+
+        rimColor=mix(rimColor,vec3(.91,.965,1.),uPearl*.85);
+        rimColor=mix(rimColor,vec3(1.,.69,.22),uSelected);
+        rimColor+=vec3(.31,.03,-.29)*dispersion*(.7+fresnel);
 
         // Quick glare sweep across the sheet.
         float dFlash = vUv.x - (1.0 - uFlash);
@@ -221,10 +248,13 @@ export function createGlassPanelMaterial(opts: GlassPanelMaterialOptions): THREE
           wavefront * 1.35
         );
         glassCol += uSecondaryColor * (outerGlow * 0.10 + wavefront * 0.32);
-        glassCol *= microScan;
+        float grain=fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.06711,.00584))))-.5;
+        glassCol=glassCol*microScan+grain*.022;
+        glassCol+=vec3(.93,.98,1.)*sheenBand*smoothstep(.78,.99,vUv.y)*2.4;
+        glassCol+=rimColor*innerHairline*(.4+fresnel);
 
         float glassAlpha = clamp(
-          (uGlassOpacity + fresnel * 0.20 + brushedStreaks * 0.18 + rimLine * 0.58 + innerHairline * 0.22 + spineGlow * 0.28 + flashBand * 0.40) * shapeMask,
+          (min(.93,uGlassOpacity+.075) + fresnel * 0.20 + brushedStreaks * 0.18 + rimLine * 0.58 + innerHairline * 0.22 + spineGlow * 0.28 + flashBand * 0.40) * shapeMask,
           0.0,
           0.95
         );
@@ -247,6 +277,7 @@ export function createGlassPanelMaterial(opts: GlassPanelMaterialOptions): THREE
     `,
     transparent: true,
     depthWrite: false,
+    forceSinglePass: true,
     blending: THREE.NormalBlending,
     side: THREE.DoubleSide,
   });
@@ -327,7 +358,7 @@ export function createRadarGridMaterial(primaryHex: string, secondaryHex: string
       void main() {
         vec2 p = (vUv - 0.5) * 2.0;
         float dist = length(p);
-        float edgeFade = smoothstep(1.02, 0.50, dist);
+        float edgeFade = 1.0 - smoothstep(0.50, 1.02, dist);
 
         vec2 gridCoord = p * 12.0;
         vec2 gLine = abs(fract(gridCoord - 0.5) - 0.5) / max(vec2(0.001), fwidth(gridCoord));
@@ -387,7 +418,7 @@ export function createShockwaveMaterial(primaryHex: string, secondaryHex: string
       void main() {
         vec2 p = (vUv - 0.5) * 2.0;
         float r = length(p);
-        float outerEdge = smoothstep(1.0, 0.97, r);
+        float outerEdge = 1.0 - smoothstep(0.97, 1.0, r);
         float band = exp(-pow(max(0.0001, abs(r - 0.94) * 24.0), 1.6));
         float innerTrail = smoothstep(0.68, 0.94, r) * (1.0 - smoothstep(0.94, 1.0, r)) * 0.28;
         float intensity = (band + innerTrail) * outerEdge;
