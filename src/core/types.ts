@@ -7,7 +7,9 @@ export type TrackingState =
   | 'WORLD_EXPANDED'
   | 'INERTIAL_FALLBACK';
 
-export type StylePresetId = 'jarvis' | 'arc-blue' | 'crimson' | 'stealth';
+export type StylePresetId = 'jarvis' | 'bpad-glass' | 'arc-blue' | 'crimson' | 'stealth';
+
+export type LayoutMode = 'table' | 'deck';
 
 export type WidgetType =
   | 'arc-core'
@@ -15,7 +17,8 @@ export type WidgetType =
   | 'clock'
   | 'telemetry'
   | 'note'
-  | 'blueprint';
+  | 'blueprint'
+  | 'globe';
 
 export type BlueprintShape = 'torus-knot' | 'icosahedron' | 'cube';
 
@@ -53,6 +56,11 @@ export interface StyleConfig {
   secondaryHex: string;
   accentHex: string;
   bgTintHex: string;
+  /** Translucent glass body tint for rounded frosted sheets. */
+  glassTintHex: string;
+  glassOpacity: number;
+  /** Intensity of anisotropic horizontal emitter light streaks (0..1). */
+  streakStrength: number;
   gridOpacity: number;
   scanlineSpeed: number;
   glowIntensity: number;
@@ -67,6 +75,12 @@ export interface SceneState {
   /** Base Phone screen aspect ratio (height / width). Used to lay out 4 corner markers accurately. */
   baseScreenAspect: number;
   ultraBloom: boolean;
+  /** Drives boot-up horizontal streak reveal (true) vs power-off shred collapse (false). */
+  powered: boolean;
+  /** 'table' spreads widgets across the desk; 'deck' focuses one swipeable B-Pad card off the emitter. */
+  layoutMode: LayoutMode;
+  /** Active card index within deck-eligible widgets when layoutMode === 'deck'. */
+  deckIndex: number;
   widgets: HologramWidget[];
   selectedWidgetId: string | null;
   emitterBrightnessHint: number;
@@ -80,6 +94,9 @@ export type SyncMessage =
   | { type: 'SET_TABLE_SCALE'; scale: number }
   | { type: 'SET_BASE_DIMENSIONS'; widthM: number; aspect: number }
   | { type: 'SET_ULTRA_BLOOM'; enabled: boolean }
+  | { type: 'SET_POWERED'; powered: boolean }
+  | { type: 'SET_LAYOUT_MODE'; mode: LayoutMode }
+  | { type: 'SET_DECK_INDEX'; index: number }
   | { type: 'UPSERT_WIDGET'; widget: HologramWidget }
   | { type: 'REMOVE_WIDGET'; id: string }
   | { type: 'SELECT_WIDGET'; id: string | null }

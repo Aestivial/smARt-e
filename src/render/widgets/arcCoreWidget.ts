@@ -6,6 +6,7 @@ import type { WidgetInstance } from './widgetTypes';
 
 export class ArcCoreWidget implements WidgetInstance {
   readonly id: string;
+  readonly type = 'arc-core' as const;
   readonly group = new THREE.Group();
 
   private coreMat: THREE.ShaderMaterial;
@@ -59,9 +60,16 @@ export class ArcCoreWidget implements WidgetInstance {
       glow: style.glowIntensity * 1.25,
     });
     this.coreSphere = new THREE.Mesh(coreGeo, this.coreMat);
-    this.coreSphere.userData.widgetHit = true;
     this.group.add(this.coreSphere);
     this.disposables.push(coreGeo, this.coreMat);
+
+    // Focused invisible hit volume matching the core & gyro rings (never motes/halo/beam!).
+    const hitGeo = new THREE.SphereGeometry(0.082, 12, 10);
+    const hitMat = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false });
+    const hitMesh = new THREE.Mesh(hitGeo, hitMat);
+    hitMesh.userData.widgetHit = true;
+    this.group.add(hitMesh);
+    this.disposables.push(hitGeo, hitMat);
 
     const shellGeo = new THREE.IcosahedronGeometry(0.056, 1);
     const shellWireGeo = new THREE.WireframeGeometry(shellGeo);
@@ -192,9 +200,6 @@ export class ArcCoreWidget implements WidgetInstance {
 
   applyConfig(widget: HologramWidget, style: StyleConfig): void {
     this.group.visible = widget.visible;
-    this.group.position.set(widget.position.x, widget.position.y, widget.position.z);
-    this.group.rotation.y = widget.rotationY;
-    this.group.scale.setScalar(widget.scale);
 
     this.coreMat.uniforms.uPrimaryColor.value.set(style.accentHex);
     this.coreMat.uniforms.uSecondaryColor.value.set(style.primaryHex);
@@ -219,10 +224,17 @@ export class ArcCoreWidget implements WidgetInstance {
     this.selectRing.visible = selected;
   }
 
-  update(dt: number, elapsedSec: number, style: StyleConfig, _telemetry: TelemetrySnapshot): void {
+  update(
+    dt: number,
+    elapsedSec: number,
+    style: StyleConfig,
+    _telemetry: TelemetrySnapshot,
+    reveal: number,
+  ): void {
     if (!this.group.visible) return;
     this.coreMat.uniforms.uTime.value = elapsedSec;
     this.beamMat.uniforms.uTime.value = elapsedSec;
+    this.group.scale.setScalar(Math.max(0.001, reveal));
 
     this.coreSphere.rotation.y += dt * 0.9;
     this.coreSphere.rotation.x += dt * 0.45;

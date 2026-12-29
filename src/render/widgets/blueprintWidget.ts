@@ -5,6 +5,7 @@ import type { WidgetInstance } from './widgetTypes';
 
 export class BlueprintWidget implements WidgetInstance {
   readonly id: string;
+  readonly type = 'blueprint' as const;
   readonly group = new THREE.Group();
   private currentShape: BlueprintShape = 'torus-knot';
   private modelGroup = new THREE.Group();
@@ -12,7 +13,6 @@ export class BlueprintWidget implements WidgetInstance {
   private wireMat: THREE.LineBasicMaterial;
   private ringMat: THREE.MeshBasicMaterial;
   private selectRing: THREE.Mesh;
-  private baseY = 0.125;
   private modelDisposables: Array<{ dispose: () => void }> = [];
   private sharedDisposables: Array<{ dispose: () => void }> = [];
 
@@ -85,20 +85,21 @@ export class BlueprintWidget implements WidgetInstance {
     }
 
     const mesh = new THREE.Mesh(geo, this.solidMat);
-    mesh.userData.widgetHit = true;
     const wireGeo = new THREE.WireframeGeometry(geo);
     const wire = new THREE.LineSegments(wireGeo, this.wireMat);
 
-    this.modelGroup.add(mesh, wire);
-    this.modelDisposables.push(geo, wireGeo);
+    // Solid hit sphere so tapping between torus loops always registers Blueprint cleanly.
+    const hitGeo = new THREE.SphereGeometry(0.068, 12, 10);
+    const hitMat = new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false });
+    const hitMesh = new THREE.Mesh(hitGeo, hitMat);
+    hitMesh.userData.widgetHit = true;
+
+    this.modelGroup.add(mesh, wire, hitMesh);
+    this.modelDisposables.push(geo, wireGeo, hitGeo, hitMat);
   }
 
   applyConfig(widget: HologramWidget, style: StyleConfig): void {
     this.group.visible = widget.visible;
-    this.baseY = widget.position.y;
-    this.group.position.set(widget.position.x, widget.position.y, widget.position.z);
-    this.group.rotation.y = widget.rotationY;
-    this.group.scale.setScalar(widget.scale);
 
     const requested = (widget.config?.shape as BlueprintShape) || 'torus-knot';
     if (requested !== this.currentShape) this.buildShape(requested);
@@ -116,13 +117,19 @@ export class BlueprintWidget implements WidgetInstance {
     this.selectRing.visible = selected;
   }
 
-  update(dt: number, elapsedSec: number): void {
+  update(
+    dt: number,
+    elapsedSec: number,
+    _style: StyleConfig,
+    _telemetry: unknown,
+    reveal: number,
+  ): void {
     if (!this.group.visible) return;
     this.solidMat.uniforms.uTime.value = elapsedSec;
     this.modelGroup.rotation.y += dt * 0.65;
     this.modelGroup.rotation.x += dt * 0.28;
     this.modelGroup.position.y = Math.sin(elapsedSec * 1.9 + 1.4) * 0.006;
-    this.group.position.y = this.baseY;
+    this.group.scale.setScalar(Math.max(0.001, reveal));
   }
 
   dispose(): void {

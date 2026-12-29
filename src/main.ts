@@ -70,8 +70,8 @@ function mountHomeMode(): ModeController {
             <button class="mode-card" id="btn-launch-view">
               <span class="mode-card-tag">PHONE 01 · PRIMARY</span>
               <h2>AR Viewer</h2>
-              <p>Open the camera, lock onto the Base Phone's 4-corner emitter markers, and expand floating widgets across the desk.</p>
-              <span class="mode-card-cta">LAUNCH CAMERA →</span>
+              <p>Open Android Chrome AR, scan your table surface, tap Lock Anchor, then tap, drag, or pinch-resize floating widgets (±25%).</p>
+              <span class="mode-card-cta">LAUNCH AR →</span>
             </button>
 
             <button class="mode-card" id="btn-launch-base">

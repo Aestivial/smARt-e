@@ -41,15 +41,15 @@ export class WebXrHybridProvider implements TrackingProvider {
   private locked = false;
   private state: TrackingState = 'INITIALIZING';
 
-  // Glowing 3D target reticle displayed before the user taps to lock the table origin.
+  // Glowing 3D target reticle displayed before the user explicitly taps Lock Anchor.
   private reticleGroup = new THREE.Group();
+  private reticleRingMat: THREE.MeshBasicMaterial;
   private reticleDisposables: Array<{ dispose: () => void }> = [];
 
   private tmpCamWorld = new THREE.Matrix4();
   private tmpPos = new THREE.Vector3();
   private tmpQuat = new THREE.Quaternion();
   private tmpScale = new THREE.Vector3();
-  private onSelectBound: () => void;
   private onEndBound: () => void;
 
   constructor(opts: WebXrProviderOptions) {
@@ -57,34 +57,46 @@ export class WebXrHybridProvider implements TrackingProvider {
     this.scene = opts.scene;
     this.overlayRoot = opts.overlayRoot;
     this.onSessionEnd = opts.onSessionEnd;
-    this.onSelectBound = () => this.lockToReticle();
     this.onEndBound = () => {
       this.cleanupSessionRefs();
       this.onSessionEnd?.();
     };
 
-    const ringGeo = new THREE.RingGeometry(0.055, 0.068, 40);
+    const ringGeo = new THREE.RingGeometry(0.068, 0.084, 48);
     ringGeo.rotateX(-Math.PI / 2);
-    const ringMat = new THREE.MeshBasicMaterial({
-      color: 0x38e8ff,
+    this.reticleRingMat = new THREE.MeshBasicMaterial({
+      color: 0x2eff9a,
       transparent: true,
-      opacity: 0.9,
+      opacity: 0.92,
       blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
     });
-    const dotGeo = new THREE.CircleGeometry(0.01, 20);
+    const innerGeo = new THREE.RingGeometry(0.025, 0.031, 32);
+    innerGeo.rotateX(-Math.PI / 2);
+    const innerMat = new THREE.MeshBasicMaterial({
+      color: 0xf5a524,
+      transparent: true,
+      opacity: 0.92,
+      blending: THREE.AdditiveBlending,
+      side: THREE.DoubleSide,
+    });
+    const dotGeo = new THREE.CircleGeometry(0.008, 20);
     dotGeo.rotateX(-Math.PI / 2);
     const dotMat = new THREE.MeshBasicMaterial({
-      color: 0xffb020,
+      color: 0xffffff,
       transparent: true,
       opacity: 0.95,
       blending: THREE.AdditiveBlending,
       side: THREE.DoubleSide,
     });
-    this.reticleGroup.add(new THREE.Mesh(ringGeo, ringMat), new THREE.Mesh(dotGeo, dotMat));
+    this.reticleGroup.add(
+      new THREE.Mesh(ringGeo, this.reticleRingMat),
+      new THREE.Mesh(innerGeo, innerMat),
+      new THREE.Mesh(dotGeo, dotMat),
+    );
     this.reticleGroup.matrixAutoUpdate = false;
     this.reticleGroup.visible = false;
-    this.reticleDisposables.push(ringGeo, ringMat, dotGeo, dotMat);
+    this.reticleDisposables.push(ringGeo, this.reticleRingMat, innerGeo, innerMat, dotGeo, dotMat);
     this.scene.add(this.reticleGroup);
   }
 
@@ -111,7 +123,6 @@ export class WebXrHybridProvider implements TrackingProvider {
         this.hitTestSource = (await session.requestHitTestSource({ space: viewerSpace })) ?? null;
       }
 
-      session.addEventListener('select', this.onSelectBound);
       session.addEventListener('end', this.onEndBound);
       this.state = 'SEARCHING_ANCHOR';
     } catch (err) {
@@ -124,16 +135,26 @@ export class WebXrHybridProvider implements TrackingProvider {
     this.latestFrame = frame ?? null;
   }
 
-  lockToReticle(): void {
-    if (!this.hasReticleHit || this.locked) return;
+  isReadyToLock(): boolean {
+    return this.hasReticleHit && !this.locked;
+  }
+
+  isLocked(): boolean {
+    return this.locked;
+  }
+
+  lockToReticle(): boolean {
+    if (!this.hasReticleHit || this.locked) return false;
     this.anchorMatrix.copy(computeWorldAnchorMatrix(new THREE.Matrix4(), this.reticleMatrix, true));
     this.locked = true;
     this.reticleGroup.visible = false;
     this.state = 'WORLD_EXPANDED';
+    return true;
   }
 
   reanchor(): void {
     this.locked = false;
+    this.hasReticleHit = false;
     this.state = 'SEARCHING_ANCHOR';
   }
 
@@ -171,8 +192,13 @@ export class WebXrHybridProvider implements TrackingProvider {
           this.reticleGroup.visible = true;
         }
       } else {
+        this.hasReticleHit = false;
         this.reticleGroup.visible = false;
       }
+    }
+
+    if (this.reticleGroup.visible) {
+      this.reticleRingMat.opacity = 0.72 + 0.24 * Math.sin(_nowMs * 0.006);
     }
 
     this.anchorMatrix.decompose(this.tmpPos, this.tmpQuat, this.tmpScale);
@@ -182,15 +208,14 @@ export class WebXrHybridProvider implements TrackingProvider {
       tableMatrix: this.anchorMatrix,
       cameraMatrix: this.tmpCamWorld,
       state: this.locked ? 'WORLD_EXPANDED' : this.hasReticleHit ? 'ANCHOR_LOCKED' : 'SEARCHING_ANCHOR',
-      visibleTags: this.hasReticleHit ? 4 : 0,
-      confidence: this.locked ? 0.96 : this.hasReticleHit ? 0.72 : 0,
+      visibleTags: 0,
+      confidence: this.locked ? 0.96 : this.hasReticleHit ? 0.85 : 0,
       cameraDistanceM: camPos.distanceTo(this.tmpPos),
     };
   }
 
   private cleanupSessionRefs(): void {
     if (this.session) {
-      this.session.removeEventListener('select', this.onSelectBound);
       this.session.removeEventListener('end', this.onEndBound);
       this.session = null;
     }

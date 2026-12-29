@@ -1,6 +1,7 @@
 import type {
   BlueprintShape,
   HologramWidget,
+  LayoutMode,
   SceneState,
   StylePresetId,
   SyncMessage,
@@ -13,7 +14,8 @@ const MAX_WIDGETS = 32;
 const MAX_TEXT_LEN = 280;
 const MAX_LABEL_LEN = 48;
 
-const VALID_STYLES = new Set<StylePresetId>(['jarvis', 'arc-blue', 'crimson', 'stealth']);
+const VALID_STYLES = new Set<StylePresetId>(['jarvis', 'bpad-glass', 'arc-blue', 'crimson', 'stealth']);
+const VALID_LAYOUTS = new Set<LayoutMode>(['table', 'deck']);
 const VALID_TYPES = new Set<WidgetType>([
   'arc-core',
   'radar-grid',
@@ -21,8 +23,13 @@ const VALID_TYPES = new Set<WidgetType>([
   'telemetry',
   'note',
   'blueprint',
+  'globe',
 ]);
 const VALID_SHAPES = new Set<BlueprintShape>(['torus-knot', 'icosahedron', 'cube']);
+
+export function getDeckEligibleWidgets(widgets: HologramWidget[]): HologramWidget[] {
+  return widgets.filter((w) => w.visible && w.type !== 'radar-grid');
+}
 
 export function createDefaultWidgets(): HologramWidget[] {
   return [
@@ -48,8 +55,8 @@ export function createDefaultWidgets(): HologramWidget[] {
       id: 'clock-left',
       type: 'clock',
       label: 'Chronometer',
-      position: { x: -0.29, y: 0.135, z: -0.05 },
-      rotationY: 0.36,
+      position: { x: -0.3, y: 0.135, z: -0.04 },
+      rotationY: 0.34,
       scale: 1,
       visible: true,
       config: { showSecondsArc: true, subtitle: 'LOCAL SYSTEM TIME' },
@@ -58,18 +65,28 @@ export function createDefaultWidgets(): HologramWidget[] {
       id: 'telemetry-right',
       type: 'telemetry',
       label: 'System Telemetry',
-      position: { x: 0.29, y: 0.14, z: -0.06 },
-      rotationY: -0.36,
+      position: { x: 0.3, y: 0.14, z: -0.05 },
+      rotationY: -0.34,
       scale: 1,
       visible: true,
       config: { subtitle: 'SPATIAL LOCK DIAGNOSTICS' },
     },
     {
+      id: 'globe-orbit',
+      type: 'globe',
+      label: 'Orbital Globe',
+      position: { x: 0, y: 0.135, z: -0.28 },
+      rotationY: 0,
+      scale: 1,
+      visible: true,
+      config: { subtitle: 'SIMULATED TRACK' },
+    },
+    {
       id: 'blueprint-rear-right',
       type: 'blueprint',
       label: 'Mk-VII Torus Node',
-      position: { x: 0.21, y: 0.125, z: -0.25 },
-      rotationY: -0.2,
+      position: { x: 0.27, y: 0.125, z: -0.26 },
+      rotationY: -0.22,
       scale: 0.85,
       visible: true,
       config: { shape: 'torus-knot', subtitle: 'SCHEMATIC // 01' },
@@ -78,13 +95,13 @@ export function createDefaultWidgets(): HologramWidget[] {
       id: 'note-rear-left',
       type: 'note',
       label: 'Spatial Note',
-      position: { x: -0.21, y: 0.11, z: -0.24 },
+      position: { x: -0.27, y: 0.115, z: -0.26 },
       rotationY: 0.22,
       scale: 0.95,
       visible: true,
       config: {
         subtitle: 'STARK LAB // MEMO',
-        text: 'Table anchor online.\nWalk around to inspect widgets.',
+        text: 'Table anchor online.\nDrag widgets or switch to Deck.',
       },
     },
   ];
@@ -92,11 +109,14 @@ export function createDefaultWidgets(): HologramWidget[] {
 
 export function createDefaultState(): SceneState {
   return {
-    styleId: 'jarvis',
+    styleId: 'bpad-glass',
     tableScale: 1.0,
     baseScreenWidthM: 0.068,
     baseScreenAspect: 2.1,
     ultraBloom: false,
+    powered: true,
+    layoutMode: 'table',
+    deckIndex: 0,
     widgets: createDefaultWidgets(),
     selectedWidgetId: null,
     emitterBrightnessHint: 65,
@@ -183,6 +203,17 @@ export function createWidgetTemplate(type: WidgetType, existingCount = 0): Holog
         config: { shape, subtitle: 'HOLO SCHEMATIC' },
       };
     }
+    case 'globe':
+      return {
+        id: uid,
+        type,
+        label: 'Orbital Globe',
+        position: { x: px, y: 0.135, z: pz },
+        rotationY: 0,
+        scale: 1.0,
+        visible: true,
+        config: { subtitle: 'SIMULATED TRACK' },
+      };
   }
 }
 
@@ -262,6 +293,12 @@ export function sanitizeSceneState(raw: unknown): SceneState | null {
     baseScreenWidthM: finiteClamp(s.baseScreenWidthM, 0.068, 0.04, 0.2),
     baseScreenAspect: finiteClamp(s.baseScreenAspect, 2.1, 0.4, 2.6),
     ultraBloom: typeof s.ultraBloom === 'boolean' ? s.ultraBloom : false,
+    powered: typeof s.powered === 'boolean' ? s.powered : true,
+    layoutMode:
+      typeof s.layoutMode === 'string' && VALID_LAYOUTS.has(s.layoutMode as LayoutMode)
+        ? (s.layoutMode as LayoutMode)
+        : 'table',
+    deckIndex: Math.floor(finiteClamp(s.deckIndex, 0, 0, MAX_WIDGETS - 1)),
     widgets: widgets.length > 0 ? widgets : createDefaultWidgets(),
     selectedWidgetId,
     emitterBrightnessHint: finiteClamp(s.emitterBrightnessHint, 65, 20, 100),
@@ -300,6 +337,16 @@ export function sanitizeSyncMessage(raw: unknown): SyncMessage | null {
         : null;
     case 'SET_ULTRA_BLOOM':
       return typeof m.enabled === 'boolean' ? { type: 'SET_ULTRA_BLOOM', enabled: m.enabled } : null;
+    case 'SET_POWERED':
+      return typeof m.powered === 'boolean' ? { type: 'SET_POWERED', powered: m.powered } : null;
+    case 'SET_LAYOUT_MODE':
+      return typeof m.mode === 'string' && VALID_LAYOUTS.has(m.mode as LayoutMode)
+        ? { type: 'SET_LAYOUT_MODE', mode: m.mode as LayoutMode }
+        : null;
+    case 'SET_DECK_INDEX':
+      return typeof m.index === 'number' && Number.isFinite(m.index)
+        ? { type: 'SET_DECK_INDEX', index: Math.floor(clamp(m.index, 0, MAX_WIDGETS - 1)) }
+        : null;
     case 'UPSERT_WIDGET': {
       const widget = sanitizeWidget(m.widget);
       return widget ? { type: 'UPSERT_WIDGET', widget } : null;
@@ -349,6 +396,12 @@ export function applySyncMessage(state: SceneState, msg: SyncMessage): SceneStat
       };
     case 'SET_ULTRA_BLOOM':
       return { ...state, ultraBloom: msg.enabled };
+    case 'SET_POWERED':
+      return { ...state, powered: msg.powered };
+    case 'SET_LAYOUT_MODE':
+      return { ...state, layoutMode: msg.mode };
+    case 'SET_DECK_INDEX':
+      return { ...state, deckIndex: Math.floor(clamp(msg.index, 0, MAX_WIDGETS - 1)) };
     case 'UPSERT_WIDGET': {
       const idx = state.widgets.findIndex((w) => w.id === msg.widget.id);
       if (idx < 0 && state.widgets.length >= MAX_WIDGETS) return state;
@@ -381,6 +434,19 @@ export function applySyncMessage(state: SceneState, msg: SyncMessage): SceneStat
 
 export function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
+}
+
+export const WIDGET_SCALE_MIN = 0.5;
+export const WIDGET_SCALE_MAX = 2.0;
+export const WIDGET_SCALE_STEP = 0.25;
+
+/**
+ * Steps widget scale cleanly in 25% increments clamped to [0.50, 2.00].
+ * E.g. 1.00 -> 1.25 (+1), 1.00 -> 0.75 (-1).
+ */
+export function stepWidgetScale(current: number, direction: 1 | -1): number {
+  const snapped = Math.round(current / WIDGET_SCALE_STEP) * WIDGET_SCALE_STEP;
+  return Number(clamp(snapped + direction * WIDGET_SCALE_STEP, WIDGET_SCALE_MIN, WIDGET_SCALE_MAX).toFixed(2));
 }
 
 export type StoreListener = (state: SceneState, originatingMsg?: SyncMessage) => void;
@@ -468,6 +534,28 @@ export class HoloStore {
 
   setUltraBloom(enabled: boolean): void {
     this.dispatch({ type: 'SET_ULTRA_BLOOM', enabled });
+  }
+
+  setPowered(powered: boolean): void {
+    this.dispatch({ type: 'SET_POWERED', powered });
+  }
+
+  setLayoutMode(mode: LayoutMode): void {
+    this.dispatch({ type: 'SET_LAYOUT_MODE', mode });
+  }
+
+  setDeckIndex(index: number): void {
+    const eligible = getDeckEligibleWidgets(this.state.widgets);
+    if (eligible.length === 0) {
+      this.dispatch({ type: 'SET_DECK_INDEX', index: 0 });
+      return;
+    }
+    const wrapped = ((Math.floor(index) % eligible.length) + eligible.length) % eligible.length;
+    this.dispatch({ type: 'SET_DECK_INDEX', index: wrapped });
+  }
+
+  cycleDeck(delta: number): void {
+    this.setDeckIndex(this.state.deckIndex + delta);
   }
 
   upsertWidget(widget: HologramWidget): void {

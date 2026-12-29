@@ -89,6 +89,8 @@ export class FiducialGyroProvider implements TrackingProvider {
   private stopped = false;
   private sampleCanvas: HTMLCanvasElement;
   private sampleCtx: CanvasRenderingContext2D;
+  private scanIntervalMs = 75;
+  private refocusTimer: ReturnType<typeof setTimeout> | null = null;
 
   private posFilter = new OneEuroVec3(1.8, 0.14);
   private quatFilter = new OneEuroQuaternion(1.5, 0.1);
@@ -128,8 +130,8 @@ export class FiducialGyroProvider implements TrackingProvider {
     this.fovDeg = opts.fovDeg ?? 58;
 
     this.sampleCanvas = document.createElement('canvas');
-    this.sampleCanvas.width = 480;
-    this.sampleCanvas.height = 270;
+    this.sampleCanvas.width = 384;
+    this.sampleCanvas.height = 216;
     const ctx = this.sampleCanvas.getContext('2d', { willReadFrequently: true });
     if (!ctx) throw new Error('2D canvas context unavailable');
     this.sampleCtx = ctx;
@@ -187,6 +189,7 @@ export class FiducialGyroProvider implements TrackingProvider {
         facingMode: { ideal: 'environment' },
         width: { ideal: 1280 },
         height: { ideal: 720 },
+        frameRate: { ideal: 60, min: 30 },
       },
       audio: false,
     });
@@ -198,6 +201,7 @@ export class FiducialGyroProvider implements TrackingProvider {
     }
 
     this.stream = stream;
+    void this.applyCameraFocusDefaults();
     this.videoEl.srcObject = stream;
     this.videoEl.setAttribute('playsinline', 'true');
     this.videoEl.muted = true;
@@ -258,6 +262,71 @@ export class FiducialGyroProvider implements TrackingProvider {
     this.state = 'ANCHOR_LOCKED';
   }
 
+  private getVideoTrack(): MediaStreamTrack | null {
+    return this.stream?.getVideoTracks?.()[0] ?? null;
+  }
+
+  private async applyCameraFocusDefaults(): Promise<void> {
+    const track = this.getVideoTrack();
+    if (!track || typeof track.applyConstraints !== 'function') return;
+    try {
+      const caps = (track.getCapabilities?.() ?? {}) as Record<string, unknown>;
+      const adv: Record<string, unknown> = {};
+      if (Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous')) {
+        adv.focusMode = 'continuous';
+      }
+      if (Array.isArray(caps.exposureMode) && caps.exposureMode.includes('continuous')) {
+        adv.exposureMode = 'continuous';
+      }
+      if (Object.keys(adv).length > 0) {
+        await track.applyConstraints({ advanced: [adv as MediaTrackConstraintSet] });
+      }
+    } catch {
+      // Device does not support camera focus constraints.
+    }
+  }
+
+  /**
+   * Triggers a single-shot refocus pulse (optionally centered at normalized tap UV)
+   * and returns to continuous autofocus when supported on Android Chrome.
+   */
+  async refocus(normX = 0.5, normY = 0.5): Promise<boolean> {
+    const track = this.getVideoTrack();
+    if (!track || typeof track.applyConstraints !== 'function') return false;
+    try {
+      const caps = (track.getCapabilities?.() ?? {}) as Record<string, unknown>;
+      const adv: Record<string, unknown> = {};
+      const supportsSingle = Array.isArray(caps.focusMode) && caps.focusMode.includes('single-shot');
+      const supportsContinuous = Array.isArray(caps.focusMode) && caps.focusMode.includes('continuous');
+
+      if (supportsSingle) adv.focusMode = 'single-shot';
+      if ('pointsOfInterest' in caps) {
+        adv.pointsOfInterest = [
+          {
+            x: Math.max(0.05, Math.min(0.95, normX)),
+            y: Math.max(0.05, Math.min(0.95, normY)),
+          },
+        ];
+      }
+      if (Object.keys(adv).length === 0) return false;
+
+      await track.applyConstraints({ advanced: [adv as MediaTrackConstraintSet] });
+      if (this.refocusTimer) clearTimeout(this.refocusTimer);
+      if (supportsContinuous) {
+        this.refocusTimer = setTimeout(() => {
+          if (!this.stopped) void this.applyCameraFocusDefaults();
+        }, 750);
+      }
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  setScanIntervalMs(ms: number): void {
+    this.scanIntervalMs = Math.max(45, Math.min(250, ms));
+  }
+
   setBoardDimensions(widthM: number, aspect: number): void {
     this.widthM = widthM;
     this.aspect = aspect;
@@ -270,6 +339,8 @@ export class FiducialGyroProvider implements TrackingProvider {
     this.hasEverLocked = false;
     this.confidence = 0;
     this.visibleTags = 0;
+    this.markerIds = [];
+    this.scanIntervalMs = 75;
     this.state = 'SEARCHING_ANCHOR';
   }
 
@@ -279,12 +350,12 @@ export class FiducialGyroProvider implements TrackingProvider {
       this.worker &&
       !this.workerBusy &&
       this.videoEl.readyState >= 2 &&
-      nowMs - this.lastSampleMs > 40
+      nowMs - this.lastSampleMs > this.scanIntervalMs
     ) {
       const vw = this.videoEl.videoWidth || 640;
       const vh = this.videoEl.videoHeight || 360;
-      const targetW = 480;
-      const targetH = Math.max(180, Math.round((vh / vw) * targetW));
+      const targetW = 384;
+      const targetH = Math.max(160, Math.round((vh / vw) * targetW));
       if (this.sampleCanvas.width !== targetW || this.sampleCanvas.height !== targetH) {
         this.sampleCanvas.width = targetW;
         this.sampleCanvas.height = targetH;
@@ -364,6 +435,10 @@ export class FiducialGyroProvider implements TrackingProvider {
 
   stop(): void {
     this.stopped = true;
+    if (this.refocusTimer) {
+      clearTimeout(this.refocusTimer);
+      this.refocusTimer = null;
+    }
     window.removeEventListener('deviceorientation', this.onOrientationBound, true);
     if (this.worker) {
       this.worker.terminate();

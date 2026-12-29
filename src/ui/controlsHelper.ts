@@ -1,15 +1,48 @@
-import type { HoloStore } from '../core/store';
-import type { BlueprintShape, HologramWidget, WidgetType } from '../core/types';
+import { soundFx } from '../core/soundFx';
+import { getDeckEligibleWidgets, stepWidgetScale, type HoloStore } from '../core/store';
+import type { BlueprintShape, HologramWidget, SceneState, WidgetType } from '../core/types';
 import { STYLE_ORDER, STYLE_PRESETS } from '../render/styles';
 
 export const WIDGET_CATALOG: Array<{ type: WidgetType; label: string }> = [
   { type: 'arc-core', label: 'Arc Core' },
-  { type: 'clock', label: 'Clock' },
+  { type: 'globe', label: 'Orbit Globe' },
+  { type: 'clock', label: 'Chrono' },
   { type: 'telemetry', label: 'Telemetry' },
   { type: 'note', label: 'Live Note' },
   { type: 'blueprint', label: '3D Model' },
   { type: 'radar-grid', label: 'Radar Grid' },
 ];
+
+export function renderDeckControls(st: SceneState): string {
+  const eligible = getDeckEligibleWidgets(st.widgets);
+  const idx = eligible.length > 0 ? st.deckIndex % eligible.length : 0;
+  const activeLabel = eligible[idx]?.label ?? 'None';
+  const sfxOn = soundFx.isEnabled();
+
+  const deckRow =
+    st.layoutMode === 'deck'
+      ? `<div class="deck-nav-row">
+          <button class="hud-btn small" id="btn-deck-prev" aria-label="Previous card">◀</button>
+          <span class="mono deck-label">${escapeHtml(activeLabel)} <span style="opacity:0.55">${idx + 1}/${eligible.length}</span></span>
+          <button class="hud-btn small" id="btn-deck-next" aria-label="Next card">▶</button>
+        </div>`
+      : '';
+
+  return `
+    <div class="btn-grid-3">
+      <button class="hud-btn small ${st.powered ? 'active' : ''}" id="btn-toggle-power">${
+        st.powered ? 'PWR ON' : 'STANDBY'
+      }</button>
+      <button class="hud-btn small ${st.layoutMode === 'deck' ? 'active' : ''}" id="btn-toggle-deck">${
+        st.layoutMode === 'deck' ? 'TO TABLE' : 'DECK MODE'
+      }</button>
+      <button class="hud-btn small ${sfxOn ? 'active' : ''}" id="btn-toggle-sfx">${
+        sfxOn ? 'SFX ON' : 'SFX OFF'
+      }</button>
+    </div>
+    ${deckRow}
+  `;
+}
 
 export function renderStyleChips(activeStyleId: string): string {
   return STYLE_ORDER.map((id) => {
@@ -69,9 +102,9 @@ export function renderSelectedWidgetEditor(widget: HologramWidget | undefined): 
       <button class="hud-btn small" data-nudge="0.06,0,0">→ Right</button>
     </div>
     <div class="btn-grid-3">
-      <button class="hud-btn small" data-rot="-0.25">⟲ Rot</button>
-      <button class="hud-btn small" data-scale="-0.12">− Size</button>
-      <button class="hud-btn small" data-scale="0.12">+ Size</button>
+      <button class="hud-btn small" data-rot="-0.39">⟲ Rot</button>
+      <button class="hud-btn small" data-scale="-1">− 25%</button>
+      <button class="hud-btn small" data-scale="1">+ 25%</button>
     </div>
     ${shapeField}
     ${noteField}
@@ -115,7 +148,39 @@ export function bindCommonControlEvents(container: HTMLElement, store: HoloStore
 
   const resetBtn = container.querySelector<HTMLButtonElement>('#btn-reset-layout');
   resetBtn?.addEventListener('click', () => {
+    soundFx.play('boot');
     store.resetLayout();
+  });
+
+  container.querySelector<HTMLButtonElement>('#btn-toggle-power')?.addEventListener('click', () => {
+    const next = !store.getState().powered;
+    soundFx.play(next ? 'boot' : 'shutdown');
+    store.setPowered(next);
+  });
+
+  container.querySelector<HTMLButtonElement>('#btn-toggle-deck')?.addEventListener('click', () => {
+    const next = store.getState().layoutMode === 'deck' ? 'table' : 'deck';
+    soundFx.play(next === 'table' ? 'deploy' : 'recall');
+    store.setLayoutMode(next);
+  });
+
+  container.querySelector<HTMLButtonElement>('#btn-toggle-sfx')?.addEventListener('click', () => {
+    soundFx.setEnabled(!soundFx.isEnabled());
+    const btn = container.querySelector<HTMLButtonElement>('#btn-toggle-sfx');
+    if (btn) {
+      btn.textContent = soundFx.isEnabled() ? 'SFX ON' : 'SFX OFF';
+      btn.classList.toggle('active', soundFx.isEnabled());
+    }
+  });
+
+  container.querySelector<HTMLButtonElement>('#btn-deck-prev')?.addEventListener('click', () => {
+    soundFx.play('flick');
+    store.cycleDeck(-1);
+  });
+
+  container.querySelector<HTMLButtonElement>('#btn-deck-next')?.addEventListener('click', () => {
+    soundFx.play('flick');
+    store.cycleDeck(1);
   });
 
   const selectedId = store.getState().selectedWidgetId;
@@ -143,8 +208,9 @@ export function bindCommonControlEvents(container: HTMLElement, store: HoloStore
   container.querySelectorAll<HTMLButtonElement>('[data-scale]').forEach((btn) => {
     btn.addEventListener('click', () => {
       if (!selected || !btn.dataset.scale) return;
-      const next = Math.max(0.35, Math.min(2.2, selected.scale + Number(btn.dataset.scale)));
-      store.upsertWidget({ ...selected, scale: Number(next.toFixed(2)) });
+      const dir: 1 | -1 = Number(btn.dataset.scale) >= 0 ? 1 : -1;
+      const next = stepWidgetScale(selected.scale, dir);
+      store.upsertWidget({ ...selected, scale: next });
     });
   });
 

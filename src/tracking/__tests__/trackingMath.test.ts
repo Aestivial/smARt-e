@@ -10,6 +10,7 @@ import {
   gravityAlignMatrix,
   positMarkerToTableCameraMatrix,
 } from '../poseMath';
+import { collectWidgetHitMeshes, resolvePickCamera } from '../../render/holoScene';
 
 function loadNodeAruco() {
   const scope: Record<string, unknown> = {};
@@ -180,5 +181,93 @@ describe('One-Euro filter & pose math', () => {
     const landscapeGeo = getBoardGeometry(0.16, 0.625);
     expect(landscapeGeo.heightM).toBeCloseTo(0.1, 4);
     expect(landscapeGeo.markerSizeM).toBeCloseTo(0.1 * 0.215, 4);
+  });
+
+  it('keeps emitter spine slits strictly clear of marker quiet zones on portrait, square, and landscape', () => {
+    const aspects = [
+      [400, 840], // portrait phone
+      [600, 600], // square edge case
+      [800, 500], // landscape tablet
+    ];
+    for (const [w, h] of aspects) {
+      const minDim = Math.min(w, h);
+      const isLandscape = w > h;
+      const markerPx = Math.round(minDim * (isLandscape ? 0.215 : 0.255));
+      const marginPx = Math.round(minDim * 0.068);
+      const qPad = (markerPx / 8) * 1.15;
+      const topMarkerQuietBottom = marginPx + markerPx + qPad;
+      const botMarkerQuietTop = h - marginPx - markerPx - qPad;
+      const slitY0 = h * 0.39;
+      const slitY1 = h * 0.61;
+      expect(slitY0).toBeGreaterThan(topMarkerQuietBottom);
+      expect(slitY1).toBeLessThan(botMarkerQuietTop);
+    }
+  });
+});
+
+describe('HoloScene raycast isolation & WebXR ArrayCamera unwrapping', () => {
+  it('ignores Points/Sprites/Lines and hits only tagged solid widgetHit meshes', () => {
+    const widgetLayer = new THREE.Group();
+
+    const arcSlot = new THREE.Group();
+    arcSlot.userData.widgetId = 'arc-core-main';
+    const motes = new THREE.Points(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0, 0, 0)]));
+    const halo = new THREE.Sprite();
+    const arcHit = new THREE.Mesh(
+      new THREE.SphereGeometry(0.082, 8, 6),
+      new THREE.MeshBasicMaterial({ transparent: true, opacity: 0, depthWrite: false }),
+    );
+    arcHit.userData.widgetHit = true;
+    arcSlot.add(motes, halo, arcHit);
+
+    const clockSlot = new THREE.Group();
+    clockSlot.userData.widgetId = 'clock-left';
+    clockSlot.position.set(-0.3, 0.135, -0.04);
+    const clockHit = new THREE.Mesh(
+      new THREE.PlaneGeometry(0.26, 0.146),
+      new THREE.MeshBasicMaterial(),
+    );
+    clockHit.userData.widgetHit = true;
+    clockSlot.add(clockHit);
+
+    const hiddenSlot = new THREE.Group();
+    hiddenSlot.visible = false;
+    const hiddenHit = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.1, 0.1));
+    hiddenHit.userData.widgetHit = true;
+    hiddenSlot.add(hiddenHit);
+
+    widgetLayer.add(arcSlot, clockSlot, hiddenSlot);
+    widgetLayer.updateMatrixWorld(true);
+
+    const targets = collectWidgetHitMeshes(widgetLayer);
+    expect(targets.length).toBe(2);
+    expect(targets[0]).toBe(arcHit);
+    expect(targets[1]).toBe(clockHit);
+
+    // Aim ray directly at clock-left (slightly off center diagonal); verify it hits clockHit (NOT Arc Core!).
+    const raycaster = new THREE.Raycaster();
+    raycaster.set(new THREE.Vector3(-0.32, 0.14, 1.0), new THREE.Vector3(0, 0, -1));
+    const hits = raycaster.intersectObjects(targets, false);
+    expect(hits.length).toBeGreaterThanOrEqual(1);
+    expect(hits.every((h) => h.object === clockHit)).toBe(true);
+  });
+
+  it('unwraps WebXR ArrayCamera into its primary eye camera with fresh inverse matrices', () => {
+    const eye = new THREE.PerspectiveCamera(60, 0.56, 0.02, 20);
+    eye.position.set(0.1, 0.4, 0.8);
+    eye.lookAt(0, 0.1, 0);
+    eye.updateMatrixWorld(true);
+    // Corrupt inverses intentionally to verify resolvePickCamera refreshes them.
+    eye.matrixWorldInverse.identity();
+    eye.projectionMatrixInverse.identity();
+
+    const xrArrayCam = new THREE.ArrayCamera([eye]);
+    const resolved = resolvePickCamera(xrArrayCam);
+    expect(resolved).toBe(eye);
+
+    const prod = new THREE.Matrix4().multiplyMatrices(eye.matrixWorld, eye.matrixWorldInverse);
+    expect(prod.elements[12]).toBeCloseTo(0, 5);
+    expect(prod.elements[13]).toBeCloseTo(0, 5);
+    expect(prod.elements[14]).toBeCloseTo(0, 5);
   });
 });

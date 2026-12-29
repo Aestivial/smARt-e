@@ -1,13 +1,16 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import {
   applySyncMessage,
   createDefaultState,
   createWidgetTemplate,
+  getDeckEligibleWidgets,
   HoloStore,
+  sanitizeSceneState,
   sanitizeSyncMessage,
   sanitizeWidget,
+  stepWidgetScale,
 } from '../store';
-import { generateRoomCode, normalizeRoomCode } from '../sync';
+import { generateRoomCode, normalizeRoomCode, SyncTransport } from '../sync';
 
 describe('HoloStore & sync reducer', () => {
   it('switches styles and clamps table expansion bounds', () => {
@@ -38,14 +41,92 @@ describe('HoloStore & sync reducer', () => {
     expect(store.getState().selectedWidgetId).toBeNull();
   });
 
-  it('creates valid widget templates for all catalog types', () => {
-    const types = ['arc-core', 'radar-grid', 'clock', 'telemetry', 'note', 'blueprint'] as const;
+  it('creates valid widget templates for all catalog types including globe', () => {
+    const types = ['arc-core', 'radar-grid', 'clock', 'telemetry', 'note', 'blueprint', 'globe'] as const;
     types.forEach((t, i) => {
       const w = createWidgetTemplate(t, i);
       expect(w.type).toBe(t);
       expect(w.visible).toBe(true);
       expect(w.id.startsWith(t)).toBe(true);
     });
+  });
+
+  it('supports powered toggle, layoutMode, deckIndex wrap, and legacy state migration', () => {
+    const store = new HoloStore(createDefaultState(), false);
+    expect(store.getState().styleId).toBe('bpad-glass');
+    expect(store.getState().powered).toBe(true);
+    expect(store.getState().layoutMode).toBe('table');
+
+    store.setPowered(false);
+    expect(store.getState().powered).toBe(false);
+
+    store.setLayoutMode('deck');
+    expect(store.getState().layoutMode).toBe('deck');
+
+    const count = getDeckEligibleWidgets(store.getState().widgets).length;
+    expect(count).toBeGreaterThanOrEqual(5);
+    store.setDeckIndex(0);
+    store.cycleDeck(-1);
+    expect(store.getState().deckIndex).toBe(count - 1);
+    store.cycleDeck(1);
+    expect(store.getState().deckIndex).toBe(0);
+
+    // Legacy snapshot without powered/layoutMode/deckIndex migrates cleanly.
+    const migrated = sanitizeSceneState({
+      styleId: 'jarvis',
+      widgets: [],
+    });
+    expect(migrated).not.toBeNull();
+    expect(migrated!.powered).toBe(true);
+    expect(migrated!.layoutMode).toBe('table');
+    expect(migrated!.deckIndex).toBe(0);
+  });
+
+  it('rejects malformed power/layout sync payloads', () => {
+    expect(sanitizeSyncMessage({ type: 'SET_POWERED', powered: 'yes' })).toBeNull();
+    expect(sanitizeSyncMessage({ type: 'SET_LAYOUT_MODE', mode: 'floating' })).toBeNull();
+    expect(sanitizeSyncMessage({ type: 'SET_DECK_INDEX', index: Number.NaN })).toBeNull();
+    expect(sanitizeSyncMessage({ type: 'SET_STYLE', styleId: 'bpad-glass' })).toEqual({
+      type: 'SET_STYLE',
+      styleId: 'bpad-glass',
+    });
+  });
+
+  it('throttles UPSERT_WIDGET per widget id without dropping concurrent widget updates', () => {
+    vi.useFakeTimers();
+    const posted: unknown[] = [];
+    const origBC = globalThis.BroadcastChannel;
+
+    class MockBC {
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      constructor(_name: string) {}
+      postMessage(data: unknown) {
+        posted.push(data);
+      }
+      close() {}
+    }
+    (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = MockBC;
+
+    try {
+      const transport = new SyncTransport({ onMessage: () => {}, onStatus: () => {} });
+      const st = createDefaultState();
+      const wA = st.widgets[2];
+      const wB = st.widgets[3];
+
+      transport.send({ type: 'UPSERT_WIDGET', widget: { ...wA, label: 'A1' } });
+      transport.send({ type: 'UPSERT_WIDGET', widget: { ...wB, label: 'B1' } });
+      transport.send({ type: 'UPSERT_WIDGET', widget: { ...wA, label: 'A2' } });
+      transport.send({ type: 'UPSERT_WIDGET', widget: { ...wB, label: 'B2' } });
+
+      vi.advanceTimersByTime(60);
+      const labels = posted.map((p) => (p as { msg: { widget: { label: string } } }).msg.widget.label);
+      expect(labels).toContain('A2');
+      expect(labels).toContain('B2');
+      transport.dispose();
+    } finally {
+      (globalThis as unknown as { BroadcastChannel: unknown }).BroadcastChannel = origBC;
+      vi.useRealTimers();
+    }
   });
 
   it('generates and normalizes pairing room codes', () => {
@@ -74,5 +155,15 @@ describe('HoloStore & sync reducer', () => {
     expect(cleaned!.scale).toBe(2.5);
     expect(cleaned!.label.length).toBe(48);
     expect(cleaned!.config!.text!.length).toBe(280);
+  });
+
+  it('steps widget scale cleanly in ±25% increments clamped to [0.50, 2.00]', () => {
+    expect(stepWidgetScale(1.0, 1)).toBe(1.25);
+    expect(stepWidgetScale(1.25, 1)).toBe(1.5);
+    expect(stepWidgetScale(2.0, 1)).toBe(2.0);
+    expect(stepWidgetScale(1.0, -1)).toBe(0.75);
+    expect(stepWidgetScale(0.75, -1)).toBe(0.5);
+    expect(stepWidgetScale(0.5, -1)).toBe(0.5);
+    expect(stepWidgetScale(0.85, 1)).toBe(1.0);
   });
 });

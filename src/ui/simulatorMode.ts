@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import type { HoloStore } from '../core/store';
+import { soundFx } from '../core/soundFx';
+import { stepWidgetScale, type HoloStore } from '../core/store';
 import type { SyncTransport } from '../core/sync';
 import { applyStyleCssVars, STYLE_PRESETS } from '../render/styles';
 import { HoloScene } from '../render/holoScene';
@@ -10,6 +11,7 @@ import type { ModeController } from './baseMode';
 import {
   bindCommonControlEvents,
   escapeHtml,
+  renderDeckControls,
   renderSelectedWidgetEditor,
   renderStyleChips,
   renderWidgetButtons,
@@ -43,6 +45,8 @@ export function mountSimulatorMode(
             <span id="sim-link">SYNC</span>
           </div>
           <div class="top-actions">
+            <button class="hud-btn small" id="btn-sim-power">PWR</button>
+            <button class="hud-btn small" id="btn-sim-deck">Deck</button>
             <button class="hud-btn small" id="btn-sim-occlude">Simulate Walk-Away</button>
             <button class="hud-btn small" id="btn-sim-open-base">Open Base Tab ↗</button>
             <button class="hud-btn small" id="btn-sim-home">Home</button>
@@ -51,7 +55,7 @@ export function mountSimulatorMode(
       </div>
 
       <div class="sim-badge-row">
-        <div class="sim-badge">DRAG: Orbit 360° · SCROLL: Zoom · CLICK HOLOGRAM: Select & Edit</div>
+        <div class="sim-badge">DRAG EMPTY: Orbit · TAP: Pop-Select · DRAG CORNER: Resize ±25% · DRAG BODY: Move</div>
       </div>
 
       <div class="dock-panel" id="sim-dock"></div>
@@ -76,12 +80,12 @@ export function mountSimulatorMode(
   renderer.outputColorSpace = THREE.SRGBColorSpace;
 
   const camera = new THREE.PerspectiveCamera(44, window.innerWidth / Math.max(1, window.innerHeight), 0.02, 20);
-  camera.position.set(0.38, 0.48, 1.06);
+  camera.position.set(0.46, 0.50, 1.24);
 
   const controls = new OrbitControls(camera, canvasEl);
   controls.enableDamping = true;
   controls.dampingFactor = 0.07;
-  controls.target.set(0.18, 0.1, -0.02);
+  controls.target.set(0.25, 0.105, -0.06);
   controls.minDistance = 0.24;
   controls.maxDistance = 2.6;
   controls.maxPolarAngle = Math.PI * 0.49;
@@ -105,7 +109,7 @@ export function mountSimulatorMode(
   deskGroup.add(deskMesh);
 
   // Subtle ambient & rim lighting strictly for the physical table & phone chassis.
-  const initStyle = STYLE_PRESETS[store.getState().styleId] ?? STYLE_PRESETS.jarvis;
+  const initStyle = STYLE_PRESETS[store.getState().styleId] ?? STYLE_PRESETS['bpad-glass'];
   const amb = new THREE.AmbientLight(0x90b8df, 0.85);
   const keyLight = new THREE.PointLight(initStyle.primaryHex, 0.9, 2.5);
   keyLight.position.set(0, 0.35, 0.15);
@@ -160,8 +164,21 @@ export function mountSimulatorMode(
   resize();
   window.addEventListener('resize', resize);
 
+  const powerTopBtn = root.querySelector<HTMLButtonElement>('#btn-sim-power')!;
+  const deckTopBtn = root.querySelector<HTMLButtonElement>('#btn-sim-deck')!;
+
+  const syncTopButtons = () => {
+    const st = store.getState();
+    powerTopBtn.textContent = st.powered ? 'PWR ON' : 'STANDBY';
+    powerTopBtn.classList.toggle('active', st.powered);
+    deckTopBtn.textContent = st.layoutMode === 'deck' ? 'To Table' : 'Deck Mode';
+    deckTopBtn.classList.toggle('active', st.layoutMode === 'deck');
+  };
+  syncTopButtons();
+
   const renderDock = () => {
     const st = store.getState();
+    syncTopButtons();
     if (!dockOpen) {
       dockEl.classList.add('collapsed');
       dockEl.innerHTML = `<button class="hud-btn primary small" id="btn-sim-dock-open">HUD Dock</button>`;
@@ -179,6 +196,11 @@ export function mountSimulatorMode(
       <div class="dock-header">
         <span class="dock-title">HoloDeck Workbench</span>
         <button class="hud-btn small" id="btn-sim-dock-close">Hide</button>
+      </div>
+
+      <div class="dock-section">
+        <div class="section-label"><span>Emitter &amp; Deck</span></div>
+        ${renderDeckControls(st)}
       </div>
 
       <div class="dock-section">
@@ -237,6 +259,18 @@ export function mountSimulatorMode(
   };
   renderDock();
 
+  powerTopBtn.addEventListener('click', () => {
+    const next = !store.getState().powered;
+    soundFx.play(next ? 'boot' : 'shutdown');
+    store.setPowered(next);
+  });
+
+  deckTopBtn.addEventListener('click', () => {
+    const next = store.getState().layoutMode === 'deck' ? 'table' : 'deck';
+    soundFx.play(next === 'table' ? 'deploy' : 'recall');
+    store.setLayoutMode(next);
+  });
+
   occludeBtn.addEventListener('click', () => {
     anchorVisible = !anchorVisible;
     simProvider.setAnchorVisible(anchorVisible);
@@ -256,14 +290,121 @@ export function mountSimulatorMode(
 
   let downX = 0;
   let downY = 0;
-  canvasEl.addEventListener('pointerdown', (ev) => {
-    downX = ev.clientX;
-    downY = ev.clientY;
+  let draggingWidgetId: string | null = null;
+  let simDragMode: 'none' | 'move' | 'corner' = 'none';
+  let dragWidgetY = 0.14;
+  let dragOffsetX = 0;
+  let dragOffsetZ = 0;
+  let dragPointerId: number | null = null;
+  let resizeRefRadius = 60;
+
+  const applySimScaleStep = (widgetId: string, dir: 1 | -1) => {
+    const w = store.getState().widgets.find((item) => item.id === widgetId);
+    if (!w) return;
+    const next = stepWidgetScale(w.scale, dir);
+    if (next === w.scale) return;
+    store.upsertWidget({ ...w, scale: next });
+    holoScene.triggerTapFeedback(widgetId);
+    soundFx.play('tick');
+  };
+
+  canvasEl.addEventListener(
+    'pointerdown',
+    (ev) => {
+      downX = ev.clientX;
+      downY = ev.clientY;
+      const hit = holoScene.pickTargetAt(ev.clientX, ev.clientY, camera);
+      if (!hit) return;
+
+      const w = store.getState().widgets.find((item) => item.id === hit.widgetId);
+      if (!w) return;
+
+      ev.stopImmediatePropagation();
+      draggingWidgetId = hit.widgetId;
+      dragPointerId = ev.pointerId;
+      controls.enabled = false;
+      store.selectWidget(hit.widgetId);
+      holoScene.triggerTapFeedback(hit.widgetId);
+      soundFx.play('tap');
+      canvasEl.setPointerCapture?.(ev.pointerId);
+
+      if (hit.isResizeHandle) {
+        const center = holoScene.getWidgetScreenCenter(hit.widgetId, camera);
+        resizeRefRadius = center
+          ? Math.max(22, Math.hypot(ev.clientX - center.x, ev.clientY - center.y))
+          : 60;
+        simDragMode = 'corner';
+        return;
+      }
+
+      if (store.getState().layoutMode === 'table' && w.type !== 'radar-grid') {
+        const planeHit = holoScene.projectPointerToTableXZ(ev.clientX, ev.clientY, camera, w.position.y);
+        if (planeHit) {
+          dragWidgetY = w.position.y;
+          dragOffsetX = w.position.x - planeHit.x;
+          dragOffsetZ = w.position.z - planeHit.z;
+          simDragMode = 'move';
+        }
+      }
+    },
+    { capture: true },
+  );
+
+  canvasEl.addEventListener('pointermove', (ev) => {
+    if (!draggingWidgetId || ev.pointerId !== dragPointerId) return;
+
+    if (simDragMode === 'corner') {
+      const center = holoScene.getWidgetScreenCenter(draggingWidgetId, camera);
+      if (!center) return;
+      const radius = Math.max(12, Math.hypot(ev.clientX - center.x, ev.clientY - center.y));
+      const ratio = radius / resizeRefRadius;
+      if (ratio >= 1.2) {
+        applySimScaleStep(draggingWidgetId, 1);
+        resizeRefRadius = radius;
+      } else if (ratio <= 0.82) {
+        applySimScaleStep(draggingWidgetId, -1);
+        resizeRefRadius = radius;
+      }
+      return;
+    }
+
+    if (simDragMode === 'move') {
+      const hit = holoScene.projectPointerToTableXZ(ev.clientX, ev.clientY, camera, dragWidgetY);
+      if (!hit) return;
+      const w = store.getState().widgets.find((item) => item.id === draggingWidgetId);
+      if (!w) return;
+      store.upsertWidget({
+        ...w,
+        position: {
+          x: Number(Math.max(-1.2, Math.min(1.2, hit.x + dragOffsetX)).toFixed(3)),
+          y: w.position.y,
+          z: Number(Math.max(-1.2, Math.min(1.2, hit.z + dragOffsetZ)).toFixed(3)),
+        },
+      });
+    }
   });
-  canvasEl.addEventListener('pointerup', (ev) => {
+
+  const endSimDrag = (ev: PointerEvent) => {
+    if (draggingWidgetId && ev.pointerId === dragPointerId) {
+      draggingWidgetId = null;
+      dragPointerId = null;
+      simDragMode = 'none';
+      controls.enabled = true;
+      renderDock();
+      return;
+    }
     if (Math.hypot(ev.clientX - downX, ev.clientY - downY) > 6) return;
     const picked = holoScene.pickWidgetAt(ev.clientX, ev.clientY, camera);
     store.selectWidget(picked);
+  };
+  canvasEl.addEventListener('pointerup', endSimDrag);
+  canvasEl.addEventListener('pointercancel', (ev) => {
+    if (ev.pointerId === dragPointerId) {
+      draggingWidgetId = null;
+      dragPointerId = null;
+      simDragMode = 'none';
+      controls.enabled = true;
+    }
   });
 
   const unsubStore = store.subscribe((st) => {
@@ -271,7 +412,12 @@ export function mountSimulatorMode(
     keyLight.color.set(style.primaryHex);
     fillLight.color.set(style.secondaryHex);
     holoScene.syncState(st);
-    if (document.activeElement?.tagName !== 'TEXTAREA' && document.activeElement?.tagName !== 'INPUT') {
+    syncTopButtons();
+    if (
+      !draggingWidgetId &&
+      document.activeElement?.tagName !== 'TEXTAREA' &&
+      document.activeElement?.tagName !== 'INPUT'
+    ) {
       renderDock();
     }
   });
@@ -285,10 +431,19 @@ export function mountSimulatorMode(
     const elapsedSec = (nowMs - startMs) / 1000;
     controls.update();
 
-    const style = STYLE_PRESETS[store.getState().styleId] ?? STYLE_PRESETS.jarvis;
+    const stNow = store.getState();
+    const style = STYLE_PRESETS[stNow.styleId] ?? STYLE_PRESETS['bpad-glass'];
     if (anchorVisible && nowMs - lastPadDrawMs > 66) {
       lastPadDrawMs = nowMs;
-      drawEmitterPad(padCtx, padCanvas.width, padCanvas.height, style.primaryHex, style.secondaryHex, elapsedSec);
+      drawEmitterPad(
+        padCtx,
+        padCanvas.width,
+        padCanvas.height,
+        style.primaryHex,
+        style.secondaryHex,
+        elapsedSec,
+        stNow.powered,
+      );
       padTex.needsUpdate = true;
     }
 

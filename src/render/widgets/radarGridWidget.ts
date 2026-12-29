@@ -5,10 +5,12 @@ import type { WidgetInstance } from './widgetTypes';
 
 export class RadarGridWidget implements WidgetInstance {
   readonly id: string;
+  readonly type = 'radar-grid' as const;
   readonly group = new THREE.Group();
   private gridMat: THREE.ShaderMaterial;
   private gridMesh: THREE.Mesh;
   private cornerBrackets: THREE.LineSegments;
+  private baseOpacity = 0.34;
   private disposables: Array<{ dispose: () => void }> = [];
 
   constructor(widget: HologramWidget, style: StyleConfig) {
@@ -53,9 +55,7 @@ export class RadarGridWidget implements WidgetInstance {
 
   applyConfig(widget: HologramWidget, style: StyleConfig): void {
     this.group.visible = widget.visible;
-    this.group.position.set(widget.position.x, widget.position.y, widget.position.z);
-    this.group.rotation.y = widget.rotationY;
-    this.group.scale.setScalar(widget.scale);
+    this.baseOpacity = style.gridOpacity;
 
     this.gridMat.uniforms.uPrimaryColor.value.set(style.primaryHex);
     this.gridMat.uniforms.uSecondaryColor.value.set(style.secondaryHex);
@@ -67,9 +67,17 @@ export class RadarGridWidget implements WidgetInstance {
     (this.cornerBrackets.material as THREE.LineBasicMaterial).opacity = selected ? 1.0 : 0.62;
   }
 
-  update(_dt: number, elapsedSec: number, _style: StyleConfig, _telemetry: TelemetrySnapshot): void {
+  update(
+    _dt: number,
+    elapsedSec: number,
+    _style: StyleConfig,
+    _telemetry: TelemetrySnapshot,
+    reveal: number,
+  ): void {
     if (!this.group.visible) return;
     this.gridMat.uniforms.uTime.value = elapsedSec;
+    this.gridMat.uniforms.uOpacity.value = this.baseOpacity * reveal;
+    this.cornerBrackets.visible = reveal > 0.15;
   }
 
   dispose(): void {

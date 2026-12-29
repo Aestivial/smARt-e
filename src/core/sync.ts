@@ -5,6 +5,15 @@ const PEER_PREFIX = 'jarvis-holo-v1-';
 
 export function generateRoomCode(len = 4): string {
   let out = '';
+  const cryptoObj = typeof globalThis !== 'undefined' ? globalThis.crypto : undefined;
+  if (cryptoObj && typeof cryptoObj.getRandomValues === 'function') {
+    const bytes = new Uint8Array(len);
+    cryptoObj.getRandomValues(bytes);
+    for (let i = 0; i < len; i++) {
+      out += ROOM_ALPHABET[bytes[i] % ROOM_ALPHABET.length];
+    }
+    return out;
+  }
   for (let i = 0; i < len; i++) {
     out += ROOM_ALPHABET[Math.floor(Math.random() * ROOM_ALPHABET.length)];
   }
@@ -198,37 +207,40 @@ export class SyncTransport {
       return;
     }
 
+    // Key UPSERT_WIDGET per widget id so rapid edits to two widgets never overwrite each other.
+    const throttleKey =
+      msg.type === 'UPSERT_WIDGET' ? `${msg.type}:${msg.widget.id}` : msg.type;
     const now = performance.now();
     const minIntervalMs = 45;
-    const last = this.lastSendByType.get(msg.type) ?? 0;
+    const last = this.lastSendByType.get(throttleKey) ?? 0;
     const elapsed = now - last;
 
     if (elapsed >= minIntervalMs) {
-      const existing = this.pendingByType.get(msg.type);
+      const existing = this.pendingByType.get(throttleKey);
       if (existing) {
         clearTimeout(existing.timer);
-        this.pendingByType.delete(msg.type);
+        this.pendingByType.delete(throttleKey);
       }
-      this.lastSendByType.set(msg.type, now);
+      this.lastSendByType.set(throttleKey, now);
       this.emitNow(msg);
       return;
     }
 
-    const existing = this.pendingByType.get(msg.type);
+    const existing = this.pendingByType.get(throttleKey);
     if (existing) {
       existing.msg = msg;
       return;
     }
 
     const timer = setTimeout(() => {
-      const pending = this.pendingByType.get(msg.type);
-      this.pendingByType.delete(msg.type);
+      const pending = this.pendingByType.get(throttleKey);
+      this.pendingByType.delete(throttleKey);
       if (pending) {
-        this.lastSendByType.set(msg.type, performance.now());
+        this.lastSendByType.set(throttleKey, performance.now());
         this.emitNow(pending.msg);
       }
     }, minIntervalMs - elapsed);
-    this.pendingByType.set(msg.type, { timer, msg });
+    this.pendingByType.set(throttleKey, { timer, msg });
   }
 
   private closePeer(): void {

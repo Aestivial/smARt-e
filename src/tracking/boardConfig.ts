@@ -155,25 +155,38 @@ export function drawEmitterPad(
   primaryHex: string,
   secondaryHex: string,
   timeSec: number,
+  powered = true,
 ): void {
   // Obsidian background for high marker contrast and genuine glow emission in dim rooms.
   ctx.fillStyle = '#03060c';
   ctx.fillRect(0, 0, width, height);
 
-  // Subtle radial reactor ambient wash centered on the phone screen.
+  const pScale = powered ? 1.0 : 0.24;
   const cx = width * 0.5;
   const cy = height * 0.5;
   const minDim = Math.min(width, height);
 
+  // Safe central emitter spine slits well clear of all 4 corner marker quiet zones (even on 1:1 screens).
+  const slitY0 = height * 0.39;
+  const slitY1 = height * 0.61;
+  const slitW = Math.max(3, minDim * 0.012);
+  ctx.save();
+  ctx.globalAlpha = powered ? 0.85 : 0.18;
+  ctx.fillStyle = primaryHex;
+  ctx.fillRect(minDim * 0.018, slitY0, slitW, slitY1 - slitY0);
+  ctx.fillRect(width - minDim * 0.018 - slitW, slitY0, slitW, slitY1 - slitY0);
+  ctx.restore();
+
+  // Subtle radial reactor ambient wash centered on the phone screen.
   const grad = ctx.createRadialGradient(cx, cy, minDim * 0.02, cx, cy, minDim * 0.62);
-  grad.addColorStop(0, `${primaryHex}33`);
-  grad.addColorStop(0.45, `${secondaryHex}14`);
+  grad.addColorStop(0, `${primaryHex}${powered ? '3a' : '12'}`);
+  grad.addColorStop(0.45, `${secondaryHex}${powered ? '16' : '08'}`);
   grad.addColorStop(1, 'rgba(3, 6, 12, 0)');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, width, height);
 
   // Subtle corner frame alignment ticks.
-  ctx.strokeStyle = `${primaryHex}44`;
+  ctx.strokeStyle = `${primaryHex}${powered ? '44' : '1f'}`;
   ctx.lineWidth = Math.max(1.5, minDim * 0.004);
   const inset = minDim * 0.028;
   const cornerLen = minDim * 0.08;
@@ -192,6 +205,7 @@ export function drawEmitterPad(
   // Central animated Stark Arc Reactor emitter pad.
   ctx.save();
   ctx.translate(cx, cy);
+  ctx.globalAlpha = pScale;
 
   // Outer fine reference ring.
   ctx.strokeStyle = `${primaryHex}45`;
@@ -202,7 +216,7 @@ export function drawEmitterPad(
 
   // Counter-rotating dashed arc ring.
   ctx.save();
-  ctx.rotate(timeSec * 0.38);
+  ctx.rotate(timeSec * (powered ? 0.38 : 0.06));
   ctx.strokeStyle = `${primaryHex}cc`;
   ctx.lineWidth = Math.max(2, minDim * 0.011);
   for (let i = 0; i < 6; i++) {
@@ -270,12 +284,16 @@ export function drawEmitterPad(
   ctx.restore();
 
   // Top & bottom subtle technical labels positioned cleanly inside the ring margin.
-  ctx.fillStyle = `${primaryHex}99`;
+  ctx.fillStyle = `${primaryHex}${powered ? '99' : '44'}`;
   ctx.font = `600 ${Math.max(10, Math.round(minDim * 0.026))}px "JetBrains Mono", monospace`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
   ctx.fillText('ANCHOR // PAD-01', cx, minDim * 0.095 + (height - minDim) * 0.08);
-  ctx.fillText('EMITTER ONLINE', cx, height - minDim * 0.095 - (height - minDim) * 0.08);
+  ctx.fillText(
+    powered ? 'EMITTER ONLINE' : 'EMITTER STANDBY',
+    cx,
+    height - minDim * 0.095 - (height - minDim) * 0.08,
+  );
 
   // Draw the 4 exact ARUCO_MIP_36h12 fiducial markers in the 4 corners.
   // Scale by min(width, height) so both portrait phones and landscape tablets/desktops

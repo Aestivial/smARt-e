@@ -1,3 +1,4 @@
+import { soundFx } from '../core/soundFx';
 import type { HoloStore } from '../core/store';
 import type { SyncTransport } from '../core/sync';
 import type { SyncStatus } from '../core/types';
@@ -6,6 +7,7 @@ import { drawEmitterPad } from '../tracking/boardConfig';
 import {
   bindCommonControlEvents,
   escapeHtml,
+  renderDeckControls,
   renderStyleChips,
   renderWidgetButtons,
 } from './controlsHelper';
@@ -134,6 +136,11 @@ export function mountBaseMode(
       </div>
 
       <div class="dock-section">
+        <div class="section-label"><span>Emitter &amp; Deck</span></div>
+        ${renderDeckControls(st)}
+      </div>
+
+      <div class="dock-section">
         <div class="section-label"><span>Style Preset</span></div>
         <div class="style-strip">${renderStyleChips(st.styleId)}</div>
       </div>
@@ -222,9 +229,49 @@ export function mountBaseMode(
   };
 
   toggleBtn.addEventListener('click', () => {
+    soundFx.play('tick');
     drawerOpen = !drawerOpen;
     drawer.hidden = !drawerOpen;
     if (drawerOpen) renderDrawer();
+  });
+
+  // Touch swipe controller on emitter pad when drawer is closed:
+  // Swipe L/R flicks deck card, swipe UP deploys to table, swipe DOWN recalls to deck, double-tap toggles power.
+  let touchStartX = 0;
+  let touchStartY = 0;
+  let lastTapMs = 0;
+  canvas.addEventListener('pointerdown', (ev) => {
+    if (drawerOpen) return;
+    touchStartX = ev.clientX;
+    touchStartY = ev.clientY;
+  });
+  canvas.addEventListener('pointerup', (ev) => {
+    if (drawerOpen) return;
+    const dx = ev.clientX - touchStartX;
+    const dy = ev.clientY - touchStartY;
+    if (Math.hypot(dx, dy) > 48) {
+      if (Math.abs(dx) > Math.abs(dy)) {
+        soundFx.play('flick');
+        if (store.getState().layoutMode !== 'deck') store.setLayoutMode('deck');
+        store.cycleDeck(dx < 0 ? 1 : -1);
+      } else if (dy < 0) {
+        soundFx.play('deploy');
+        store.setLayoutMode('table');
+      } else {
+        soundFx.play('recall');
+        store.setLayoutMode('deck');
+      }
+      return;
+    }
+    const now = performance.now();
+    if (now - lastTapMs < 320) {
+      const nextPow = !store.getState().powered;
+      soundFx.play(nextPow ? 'boot' : 'shutdown');
+      store.setPowered(nextPow);
+      lastTapMs = 0;
+    } else {
+      lastTapMs = now;
+    }
   });
 
   const unsubStore = store.subscribe((st) => {
@@ -238,8 +285,9 @@ export function mountBaseMode(
   const loop = (now: number) => {
     if (disposed) return;
     const t = (now - startMs) / 1000;
-    const style = STYLE_PRESETS[store.getState().styleId] ?? STYLE_PRESETS.jarvis;
-    drawEmitterPad(ctx, canvas.width, canvas.height, style.primaryHex, style.secondaryHex, t);
+    const st = store.getState();
+    const style = STYLE_PRESETS[st.styleId] ?? STYLE_PRESETS['bpad-glass'];
+    drawEmitterPad(ctx, canvas.width, canvas.height, style.primaryHex, style.secondaryHex, t, st.powered);
     const nextStatus = sync.getStatus();
     if (nextStatus !== syncStatus) {
       syncStatus = nextStatus;
