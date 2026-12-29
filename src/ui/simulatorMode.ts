@@ -1,26 +1,28 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
+import { SnapAudioDetector } from '../core/snapAudio';
 import { soundFx } from '../core/soundFx';
 import { stepWidgetScale, type HoloStore } from '../core/store';
 import type { SyncTransport } from '../core/sync';
-import { applyStyleCssVars, STYLE_PRESETS } from '../render/styles';
+import { STYLE_PRESETS } from '../render/styles';
 import { HoloScene } from '../render/holoScene';
 import { drawEmitterPad } from '../tracking/boardConfig';
+import type { HandFrameState } from '../tracking/handGestures';
+import { HandOverlay } from '../tracking/handOverlay';
+import { HandTracker } from '../tracking/handTracker';
 import { SimulatorProvider } from '../tracking/simulatorProvider';
 import type { ModeController } from './baseMode';
 import {
-  bindCommonControlEvents,
-  escapeHtml,
-  renderDeckControls,
-  renderSelectedWidgetEditor,
-  renderStyleChips,
-  renderWidgetButtons,
+  bindControlCenterEvents,
+  ICONS,
+  renderControlCenter,
+  syncUiTheme,
+  type SettingsTab,
 } from './controlsHelper';
 
 /**
- * Full 3D desktop tabletop sandbox displaying the live animated Base Phone emitter slab
- * (with exact 4-corner ArUco tags) on a matte desk, letting users inspect, orbit, style-switch,
- * add/nudge widgets, and test two-tab #base <-> #sim sync before touching physical phones.
+ * Full 3D desktop tabletop workbench with live Base Phone slab, tabbed Control Center,
+ * webcam Hand Tracking overlay (pinch-drag, two-hand scale, snap-to-Orb), and acoustic Snap Mic.
  */
 export function mountSimulatorMode(
   root: HTMLElement,
@@ -31,44 +33,77 @@ export function mountSimulatorMode(
   root.innerHTML = `
     <div class="viewport-stage" id="sim-stage">
       <canvas class="webgl-canvas" id="sim-canvas"></canvas>
+      <canvas class="hand-overlay-canvas" id="sim-hand-canvas"></canvas>
 
       <div class="hud-overlay">
-        <div class="top-bar">
+        <div class="top-bar hud-interactive">
           <div class="status-group">
             <span class="status-dot locked" id="sim-dot"></span>
-            <span id="sim-status">ANCHOR LOCKED</span>
-            <span style="opacity:0.45">|</span>
-            <span id="sim-fps">60 FPS</span>
-            <span style="opacity:0.45">|</span>
-            <span id="sim-tags">4/4 TAGS</span>
-            <span style="opacity:0.45">|</span>
-            <span id="sim-link">SYNC</span>
+            <span id="sim-status">LOCKED</span>
+            <span class="status-metric status-metric-hide-sm" id="sim-fps">60 FPS</span>
+            <span class="status-metric status-metric-hide-sm" id="sim-tags">4/4</span>
+            <span class="status-metric status-metric-hide-sm" id="sim-link">SYNC</span>
           </div>
-          <div class="top-actions">
-            <button class="hud-btn small" id="btn-sim-power">PWR</button>
-            <button class="hud-btn small" id="btn-sim-deck">Deck</button>
-            <button class="hud-btn small" id="btn-sim-occlude">Simulate Walk-Away</button>
-            <button class="hud-btn small" id="btn-sim-open-base">Open Base Tab ↗</button>
-            <button class="hud-btn small" id="btn-sim-home">Home</button>
-          </div>
+
+          <nav class="pill-dock" aria-label="Quick controls">
+            <button class="hud-pill" id="btn-sim-orb" title="Collapse or expand Orb (O)">
+              ${ICONS.orb}<span class="pill-label-hide-sm">Orb</span>
+            </button>
+            <button class="hud-pill" id="btn-sim-mic" title="Acoustic snap detector (M)">
+              ${ICONS.mic}<span class="pill-label-hide-sm">Snap Mic</span>
+            </button>
+            <button class="hud-pill" id="btn-sim-hands" title="Webcam hand tracking (H)">
+              ${ICONS.hand}<span class="pill-label-hide-sm">Hands</span>
+            </button>
+            <span class="pill-sep" aria-hidden="true"></span>
+            <button class="hud-pill" id="btn-sim-settings" aria-expanded="false">
+              ${ICONS.settings}<span class="pill-label-hide-sm">Settings</span>
+            </button>
+            <button class="hud-pill" id="btn-sim-home" title="Back to Home" aria-label="Home">
+              ${ICONS.home}<span class="pill-label-hide-sm">Home</span>
+            </button>
+          </nav>
         </div>
       </div>
 
-      <div class="sim-badge-row">
-        <div class="sim-badge">DRAG EMPTY: Orbit · TAP: Pop-Select · DRAG CORNER: Resize ±25% · DRAG BODY: Move</div>
+      <div class="viewer-toast" id="sim-toast" hidden></div>
+
+      <div class="hand-pip-card" id="sim-hand-pip" hidden>
+        <video class="hand-pip-video" id="sim-hand-video" autoplay playsinline muted></video>
+        <div class="hand-pip-bar">
+          <span class="hand-pip-status">
+            <span class="status-dot locked" id="sim-hand-dot"></span>
+            <span id="sim-hand-status">HAND CAM</span>
+          </span>
+          <button class="hand-pip-close" id="btn-sim-pip-close" aria-label="Close hand camera">${ICONS.close}</button>
+        </div>
       </div>
 
-      <div class="dock-panel" id="sim-dock"></div>
+      <div class="sim-badge-row" id="sim-hint-row">
+        <div class="sim-badge">O Orb · M Mic · H Hands · Drag Move · Corner ±25%</div>
+      </div>
+
+      <aside class="dock-panel" id="sim-dock" aria-label="Control center" hidden></aside>
     </div>
   `;
 
   const canvasEl = root.querySelector<HTMLCanvasElement>('#sim-canvas')!;
+  const handCanvasEl = root.querySelector<HTMLCanvasElement>('#sim-hand-canvas')!;
+  const handPipEl = root.querySelector<HTMLDivElement>('#sim-hand-pip')!;
+  const handVideoEl = root.querySelector<HTMLVideoElement>('#sim-hand-video')!;
+  const handDotEl = root.querySelector<HTMLSpanElement>('#sim-hand-dot')!;
+  const handStatusEl = root.querySelector<HTMLSpanElement>('#sim-hand-status')!;
+  const hintRowEl = root.querySelector<HTMLDivElement>('#sim-hint-row')!;
+  const toastEl = root.querySelector<HTMLDivElement>('#sim-toast')!;
   const statusDot = root.querySelector<HTMLSpanElement>('#sim-dot')!;
   const statusTxt = root.querySelector<HTMLSpanElement>('#sim-status')!;
   const fpsTxt = root.querySelector<HTMLSpanElement>('#sim-fps')!;
   const tagsTxt = root.querySelector<HTMLSpanElement>('#sim-tags')!;
   const linkTxt = root.querySelector<HTMLSpanElement>('#sim-link')!;
-  const occludeBtn = root.querySelector<HTMLButtonElement>('#btn-sim-occlude')!;
+  const orbBtn = root.querySelector<HTMLButtonElement>('#btn-sim-orb')!;
+  const micBtn = root.querySelector<HTMLButtonElement>('#btn-sim-mic')!;
+  const handsBtn = root.querySelector<HTMLButtonElement>('#btn-sim-hands')!;
+  const settingsBtn = root.querySelector<HTMLButtonElement>('#btn-sim-settings')!;
   const dockEl = root.querySelector<HTMLDivElement>('#sim-dock')!;
 
   const renderer = new THREE.WebGLRenderer({
@@ -76,11 +111,11 @@ export function mountSimulatorMode(
     antialias: true,
     powerPreference: 'high-performance',
   });
-  renderer.setClearColor(0x03070e, 1);
+  renderer.setClearColor(0x03050b, 1);
   renderer.outputColorSpace = THREE.SRGBColorSpace;
 
   const camera = new THREE.PerspectiveCamera(44, window.innerWidth / Math.max(1, window.innerHeight), 0.02, 20);
-  camera.position.set(0.46, 0.50, 1.24);
+  camera.position.set(0.46, 0.5, 1.24);
 
   const controls = new OrbitControls(camera, canvasEl);
   controls.enableDamping = true;
@@ -90,50 +125,48 @@ export function mountSimulatorMode(
   controls.maxDistance = 2.6;
   controls.maxPolarAngle = Math.PI * 0.49;
 
+  const initState = store.getState();
+  const initStyle = syncUiTheme(initState.styleId);
   const holoScene = new HoloScene(renderer, 1.75);
-  holoScene.syncState(store.getState());
+  holoScene.syncState(initState);
   const simProvider = new SimulatorProvider(() => camera.position);
   void simProvider.start();
 
-  // Virtual dark studio desk environment so the expanded hologram has clear spatial depth.
+  // Virtual dark studio desk environment for crisp spatial depth.
   const deskGroup = new THREE.Group();
   const deskGeo = new THREE.PlaneGeometry(3.2, 2.2);
   deskGeo.rotateX(-Math.PI / 2);
   const deskMat = new THREE.MeshStandardMaterial({
-    color: 0x0b111b,
+    color: 0x090d16,
     roughness: 0.72,
-    metalness: 0.18,
+    metalness: 0.2,
   });
   const deskMesh = new THREE.Mesh(deskGeo, deskMat);
   deskMesh.position.y = -0.009;
   deskGroup.add(deskMesh);
 
-  // Subtle ambient & rim lighting strictly for the physical table & phone chassis.
-  const initStyle = STYLE_PRESETS[store.getState().styleId] ?? STYLE_PRESETS['bpad-glass'];
   const amb = new THREE.AmbientLight(0x90b8df, 0.85);
-  const keyLight = new THREE.PointLight(initStyle.primaryHex, 0.9, 2.5);
+  const keyLight = new THREE.PointLight(initStyle.primaryHex, 0.92, 2.5);
   keyLight.position.set(0, 0.35, 0.15);
-  const fillLight = new THREE.PointLight(initStyle.secondaryHex, 0.35, 2.2);
+  const fillLight = new THREE.PointLight(initStyle.secondaryHex, 0.36, 2.2);
   fillLight.position.set(-0.4, 0.28, -0.35);
   deskGroup.add(amb, keyLight, fillLight);
 
-  // Physical Base Phone slab resting flat at TableRoot origin (0, 0, 0).
-  const phoneW = store.getState().baseScreenWidthM;
-  const phoneH = phoneW * store.getState().baseScreenAspect;
+  const phoneW = initState.baseScreenWidthM;
+  const phoneH = phoneW * initState.baseScreenAspect;
   const bodyGeo = new THREE.BoxGeometry(phoneW + 0.006, 0.008, phoneH + 0.006);
   const bodyMat = new THREE.MeshStandardMaterial({
-    color: 0x18212e,
-    metalness: 0.85,
-    roughness: 0.28,
+    color: 0x161e2a,
+    metalness: 0.86,
+    roughness: 0.26,
   });
   const phoneBody = new THREE.Mesh(bodyGeo, bodyMat);
   phoneBody.position.y = -0.0045;
   deskGroup.add(phoneBody);
 
-  // Live animated Base Phone screen displaying the exact 4-corner ArUco emitter canvas.
   const padCanvas = document.createElement('canvas');
   padCanvas.width = 256;
-  padCanvas.height = Math.round(256 * store.getState().baseScreenAspect);
+  padCanvas.height = Math.round(256 * initState.baseScreenAspect);
   const padCtx = padCanvas.getContext('2d')!;
   const padTex = new THREE.CanvasTexture(padCanvas);
   padTex.colorSpace = THREE.SRGBColorSpace;
@@ -146,148 +179,26 @@ export function mountSimulatorMode(
 
   holoScene.scene.add(deskGroup);
 
-  let dockOpen = true;
+  const handOverlay = new HandOverlay(handCanvasEl);
+
+  let dockOpen = false;
+  let activeTab: SettingsTab = 'scene';
   let anchorVisible = true;
   let lastPadDrawMs = 0;
   let disposed = false;
   let lastTimeMs = performance.now();
   const startMs = lastTimeMs;
   let rafId = 0;
+  let liveFps = 60;
+  let lastStyleId = initState.styleId;
+  let lastOrbMode = initState.orbMode;
+  let toastTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const resize = () => {
-    const w = window.innerWidth;
-    const h = Math.max(1, window.innerHeight);
-    renderer.setSize(w, h, false);
-    camera.aspect = w / h;
-    camera.updateProjectionMatrix();
-  };
-  resize();
-  window.addEventListener('resize', resize);
+  let handsStatusText = '21-landmark pinch & snap';
+  let handsStarting = false;
+  let micStarting = false;
 
-  const powerTopBtn = root.querySelector<HTMLButtonElement>('#btn-sim-power')!;
-  const deckTopBtn = root.querySelector<HTMLButtonElement>('#btn-sim-deck')!;
-
-  const syncTopButtons = () => {
-    const st = store.getState();
-    powerTopBtn.textContent = st.powered ? 'PWR ON' : 'STANDBY';
-    powerTopBtn.classList.toggle('active', st.powered);
-    deckTopBtn.textContent = st.layoutMode === 'deck' ? 'To Table' : 'Deck Mode';
-    deckTopBtn.classList.toggle('active', st.layoutMode === 'deck');
-  };
-  syncTopButtons();
-
-  const renderDock = () => {
-    const st = store.getState();
-    syncTopButtons();
-    if (!dockOpen) {
-      dockEl.classList.add('collapsed');
-      dockEl.innerHTML = `<button class="hud-btn primary small" id="btn-sim-dock-open">HUD Dock</button>`;
-      dockEl.querySelector('#btn-sim-dock-open')?.addEventListener('click', () => {
-        dockOpen = true;
-        renderDock();
-      });
-      return;
-    }
-
-    dockEl.classList.remove('collapsed');
-    const selected = st.widgets.find((w) => w.id === st.selectedWidgetId);
-
-    dockEl.innerHTML = `
-      <div class="dock-header">
-        <span class="dock-title">HoloDeck Workbench</span>
-        <button class="hud-btn small" id="btn-sim-dock-close">Hide</button>
-      </div>
-
-      <div class="dock-section">
-        <div class="section-label"><span>Emitter &amp; Deck</span></div>
-        ${renderDeckControls(st)}
-      </div>
-
-      <div class="dock-section">
-        <div class="section-label"><span>Style Preset</span></div>
-        <div class="style-strip">${renderStyleChips(st.styleId)}</div>
-      </div>
-
-      <div class="dock-section">
-        <div class="section-label"><span>Spawn Widget</span></div>
-        <div class="btn-grid-3">${renderWidgetButtons()}</div>
-      </div>
-
-      <div class="dock-section">
-        <div class="section-label">
-          <span>Active Widgets</span>
-          <span class="mono">${st.widgets.length}</span>
-        </div>
-        <div class="widget-list">
-          ${st.widgets
-            .map(
-              (w) => `
-            <button class="widget-row ${st.selectedWidgetId === w.id ? 'selected' : ''}" data-select-widget="${escapeHtml(w.id)}">
-              <span>${escapeHtml(w.label)}</span>
-              <span class="mono" style="font-size:10px;opacity:0.65">${escapeHtml(w.type)}</span>
-            </button>`,
-            )
-            .join('')}
-        </div>
-      </div>
-
-      <div class="dock-section">
-        <div class="section-label"><span>Inspector</span></div>
-        ${renderSelectedWidgetEditor(selected)}
-      </div>
-
-      <div class="dock-section">
-        <div class="section-label">
-          <span>Table Expansion</span>
-          <span class="mono" data-readout="table-scale">${st.tableScale.toFixed(2)}×</span>
-        </div>
-        <input class="hud-range" id="input-table-scale" type="range" min="0.55" max="1.8" step="0.05" value="${st.tableScale}" />
-        <div class="btn-grid">
-          <button class="hud-btn small ${st.ultraBloom ? 'active' : ''}" id="btn-toggle-bloom">Glow+ ${
-            st.ultraBloom ? 'ON' : 'OFF'
-          }</button>
-          <button class="hud-btn small" id="btn-reset-layout">Reset Layout</button>
-        </div>
-      </div>
-    `;
-
-    bindCommonControlEvents(dockEl, store);
-    dockEl.querySelector('#btn-sim-dock-close')?.addEventListener('click', () => {
-      dockOpen = false;
-      renderDock();
-    });
-  };
-  renderDock();
-
-  powerTopBtn.addEventListener('click', () => {
-    const next = !store.getState().powered;
-    soundFx.play(next ? 'boot' : 'shutdown');
-    store.setPowered(next);
-  });
-
-  deckTopBtn.addEventListener('click', () => {
-    const next = store.getState().layoutMode === 'deck' ? 'table' : 'deck';
-    soundFx.play(next === 'table' ? 'deploy' : 'recall');
-    store.setLayoutMode(next);
-  });
-
-  occludeBtn.addEventListener('click', () => {
-    anchorVisible = !anchorVisible;
-    simProvider.setAnchorVisible(anchorVisible);
-    phoneBody.visible = anchorVisible;
-    phoneScreen.visible = anchorVisible;
-    occludeBtn.textContent = anchorVisible ? 'Simulate Walk-Away' : 'Restore Base Phone';
-    occludeBtn.classList.toggle('active', !anchorVisible);
-  });
-
-  root.querySelector('#btn-sim-open-base')?.addEventListener('click', () => {
-    window.open(`${location.origin}${location.pathname}#base`, '_blank', 'noopener');
-  });
-
-  root.querySelector('#btn-sim-home')?.addEventListener('click', () => {
-    onNavigate('#home');
-  });
-
+  // Pointer & Hand drag states (shared clean step math).
   let downX = 0;
   let downY = 0;
   let draggingWidgetId: string | null = null;
@@ -297,6 +208,24 @@ export function mountSimulatorMode(
   let dragOffsetZ = 0;
   let dragPointerId: number | null = null;
   let resizeRefRadius = 60;
+  let orbTapped = false;
+
+  let handGrabWidgetId: string | null = null;
+  let handDragMode: 'none' | 'move' | 'corner' = 'none';
+  let handDragY = 0.14;
+  let handOffsetX = 0;
+  let handOffsetZ = 0;
+  let handResizeRefRadius = 60;
+  let lastTwoHandRatio = 1;
+
+  const showToast = (msg: string, ms = 1500) => {
+    toastEl.textContent = msg;
+    toastEl.hidden = false;
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      if (!disposed) toastEl.hidden = true;
+    }, ms);
+  };
 
   const applySimScaleStep = (widgetId: string, dir: 1 | -1) => {
     const w = store.getState().widgets.find((item) => item.id === widgetId);
@@ -306,7 +235,392 @@ export function mountSimulatorMode(
     store.upsertWidget({ ...w, scale: next });
     holoScene.triggerTapFeedback(widgetId);
     soundFx.play('tick');
+    showToast(`${w.label}: ${next.toFixed(2)}×`, 950);
   };
+
+  const snapDetector = new SnapAudioDetector(() => {
+    if (disposed) return;
+    soundFx.play('snap');
+    store.toggleOrbMode();
+    showToast(store.getState().orbMode ? 'Snap → Orb collapsed' : 'Snap → Table expanded', 1400);
+  });
+
+  const handleHandFrame = (frame: HandFrameState) => {
+    if (disposed) return;
+    const stNow = store.getState();
+    const style = STYLE_PRESETS[stNow.styleId] ?? STYLE_PRESETS['bpad-glass'];
+    // HandTracker uses mirror: true (coords already mirrored to screen space), so omit mirror here.
+    handOverlay.render(frame, {
+      primary: style.primaryHex,
+      secondary: style.secondaryHex,
+      accent: style.accentHex,
+    });
+
+    const vw = window.innerWidth;
+    const vh = Math.max(1, window.innerHeight);
+
+    for (const ev of frame.events) {
+      const px = ev.x * vw;
+      const py = ev.y * vh;
+
+      if (ev.type === 'snap') {
+        soundFx.play('snap');
+        store.toggleOrbMode();
+        showToast(store.getState().orbMode ? 'Hand Snap → Orb' : 'Hand Snap → Expand', 1400);
+        continue;
+      }
+
+      if (ev.type === 'two-hand-scale' && typeof ev.scaleRatio === 'number') {
+        const selId = store.getState().selectedWidgetId;
+        if (!selId) continue;
+        const stepRatio = ev.scaleRatio / Math.max(0.1, lastTwoHandRatio);
+        if (stepRatio >= 1.2) {
+          applySimScaleStep(selId, 1);
+          lastTwoHandRatio = ev.scaleRatio;
+        } else if (stepRatio <= 0.82) {
+          applySimScaleStep(selId, -1);
+          lastTwoHandRatio = ev.scaleRatio;
+        }
+        continue;
+      }
+
+      if (ev.type === 'pinch-start') {
+        lastTwoHandRatio = 1;
+        const hit = holoScene.pickTargetAt(px, py, camera);
+        if (!hit) continue;
+
+        if (store.getState().orbMode || hit.widgetId === '__orb-core__') {
+          store.toggleOrbMode();
+          continue;
+        }
+
+        const w = store.getState().widgets.find((item) => item.id === hit.widgetId);
+        if (!w) continue;
+
+        handGrabWidgetId = hit.widgetId;
+        controls.enabled = false;
+        store.selectWidget(hit.widgetId);
+        holoScene.triggerTapFeedback(hit.widgetId);
+        soundFx.play('tap');
+
+        if (hit.isResizeHandle) {
+          const center = holoScene.getWidgetScreenCenter(hit.widgetId, camera);
+          handResizeRefRadius = center
+            ? Math.max(22, Math.hypot(px - center.x, py - center.y))
+            : 60;
+          handDragMode = 'corner';
+        } else if (store.getState().layoutMode === 'table' && w.type !== 'radar-grid') {
+          const planeHit = holoScene.projectPointerToTableXZ(px, py, camera, w.position.y);
+          if (planeHit) {
+            handDragY = w.position.y;
+            handOffsetX = w.position.x - planeHit.x;
+            handOffsetZ = w.position.z - planeHit.z;
+            handDragMode = 'move';
+          }
+        }
+        continue;
+      }
+
+      if (ev.type === 'pinch-move' && handGrabWidgetId) {
+        if (handDragMode === 'corner') {
+          const center = holoScene.getWidgetScreenCenter(handGrabWidgetId, camera);
+          if (!center) continue;
+          const radius = Math.max(12, Math.hypot(px - center.x, py - center.y));
+          const ratio = radius / handResizeRefRadius;
+          if (ratio >= 1.2) {
+            applySimScaleStep(handGrabWidgetId, 1);
+            handResizeRefRadius = radius;
+          } else if (ratio <= 0.82) {
+            applySimScaleStep(handGrabWidgetId, -1);
+            handResizeRefRadius = radius;
+          }
+        } else if (handDragMode === 'move') {
+          const planeHit = holoScene.projectPointerToTableXZ(px, py, camera, handDragY);
+          if (!planeHit) continue;
+          const w = store.getState().widgets.find((item) => item.id === handGrabWidgetId);
+          if (!w) continue;
+          store.upsertWidget({
+            ...w,
+            position: {
+              x: Number(Math.max(-1.2, Math.min(1.2, planeHit.x + handOffsetX)).toFixed(3)),
+              y: w.position.y,
+              z: Number(Math.max(-1.2, Math.min(1.2, planeHit.z + handOffsetZ)).toFixed(3)),
+            },
+          });
+        }
+        continue;
+      }
+
+      if (ev.type === 'pinch-end') {
+        if (handGrabWidgetId) {
+          handGrabWidgetId = null;
+          handDragMode = 'none';
+          controls.enabled = true;
+          lastTwoHandRatio = 1;
+        }
+      }
+    }
+  };
+
+  const handTracker = new HandTracker({
+    videoEl: handVideoEl,
+    mirror: true,
+    onFrame: handleHandFrame,
+    onStatus(status, detail) {
+      if (disposed) return;
+      if (status === 'loading') {
+        handsStatusText = 'Loading MediaPipe…';
+        handStatusEl.textContent = 'LOADING…';
+        handDotEl.className = 'status-dot fallback';
+      } else if (status === 'active') {
+        handsStatusText = 'Live 21-landmark tracking';
+        handStatusEl.textContent = 'HANDS LIVE';
+        handDotEl.className = 'status-dot locked';
+      } else if (status === 'error' || status === 'unavailable') {
+        handsStatusText = detail || 'Camera unavailable';
+        handStatusEl.textContent = 'UNAVAILABLE';
+        handDotEl.className = 'status-dot searching';
+      } else {
+        handsStatusText = '21-landmark pinch & snap';
+        handStatusEl.textContent = 'HAND CAM';
+        handDotEl.className = 'status-dot';
+      }
+      syncQuickPills();
+      if (dockOpen && activeTab === 'system') renderDock();
+    },
+  });
+
+  const syncQuickPills = () => {
+    const st = store.getState();
+    const handsOn = handTracker.isActive();
+    const micOn = snapDetector.isActive();
+
+    orbBtn.classList.toggle('active-warn', !!st.orbMode);
+    orbBtn.setAttribute('aria-pressed', String(!!st.orbMode));
+    micBtn.classList.toggle('active-ok', micOn || micStarting);
+    micBtn.setAttribute('aria-pressed', String(micOn));
+    handsBtn.classList.toggle('active', handsOn || handsStarting);
+    handsBtn.setAttribute('aria-pressed', String(handsOn));
+    settingsBtn.classList.toggle('active', dockOpen);
+    settingsBtn.setAttribute('aria-expanded', String(dockOpen));
+
+    handPipEl.hidden = !handsOn && !handsStarting;
+    hintRowEl.style.opacity = handsOn ? '0.4' : '1';
+  };
+
+  const stopHands = () => {
+    handTracker.stop();
+    handOverlay.clear();
+    handsStarting = false;
+    handGrabWidgetId = null;
+    handDragMode = 'none';
+    controls.enabled = true;
+    syncQuickPills();
+    if (dockOpen && activeTab === 'system') renderDock();
+  };
+
+  const toggleHands = async () => {
+    if (handsStarting) return;
+    if (handTracker.isActive()) {
+      stopHands();
+      showToast('Hand Tracking stopped', 1100);
+      return;
+    }
+    handsStarting = true;
+    handPipEl.hidden = false;
+    handStatusEl.textContent = 'STARTING…';
+    handDotEl.className = 'status-dot fallback';
+    try {
+      await handTracker.start();
+      if (disposed) {
+        stopHands();
+        return;
+      }
+      handsStarting = false;
+      if (!handTracker.isActive()) {
+        stopHands();
+        showToast(`Hands unavailable: ${handsStatusText}`, 2600);
+        return;
+      }
+      syncQuickPills();
+      showToast('Hand Tracking active · Pinch or Snap', 1800);
+    } catch (err) {
+      if (disposed) return;
+      handsStarting = false;
+      stopHands();
+      const msg = err instanceof Error ? err.message : 'Camera access denied';
+      showToast(`Hands unavailable: ${msg}`, 2600);
+    }
+  };
+
+  const toggleMic = async () => {
+    if (micStarting) return;
+    if (snapDetector.isActive()) {
+      snapDetector.stop();
+      syncQuickPills();
+      showToast('Snap Mic muted', 1100);
+      if (dockOpen && activeTab === 'system') renderDock();
+      return;
+    }
+    micStarting = true;
+    try {
+      await snapDetector.start();
+      if (disposed) {
+        snapDetector.stop();
+        return;
+      }
+      micStarting = false;
+      syncQuickPills();
+      showToast('Snap Mic listening · Snap fingers to toggle Orb', 2000);
+      if (dockOpen && activeTab === 'system') renderDock();
+    } catch (err) {
+      if (disposed) return;
+      micStarting = false;
+      syncQuickPills();
+      const msg = err instanceof Error ? err.message : 'Mic access denied';
+      showToast(`Snap Mic failed: ${msg}`, 2400);
+    }
+  };
+
+  const onVisibilityChange = () => {
+    if (document.hidden) {
+      if (handTracker.isActive()) stopHands();
+      if (snapDetector.isActive()) snapDetector.stop();
+      syncQuickPills();
+    }
+  };
+  document.addEventListener('visibilitychange', onVisibilityChange);
+
+  const resize = () => {
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    renderer.setSize(w, h, false);
+    handOverlay.resize(w, h);
+    camera.aspect = w / h;
+    camera.updateProjectionMatrix();
+  };
+  resize();
+  window.addEventListener('resize', resize);
+
+  const renderDock = () => {
+    const st = store.getState();
+    dockEl.hidden = !dockOpen;
+    syncQuickPills();
+    if (!dockOpen) return;
+
+    const extraSystemActionsHtml = `
+      <div class="btn-grid-2">
+        <button class="hud-btn small ${!anchorVisible ? 'active' : ''}" id="btn-sim-occlude">${
+          anchorVisible ? 'Walk-Away' : 'Restore Pad'
+        }</button>
+        <button class="hud-btn small" id="btn-sim-open-base">Base Tab ↗</button>
+      </div>
+    `;
+
+    dockEl.innerHTML = renderControlCenter({
+      title: 'Workbench',
+      subtitle: `${st.orbMode ? 'ORB SINGULARITY' : st.layoutMode.toUpperCase()} · ${liveFps} FPS`,
+      activeTab,
+      state: st,
+      fps: liveFps,
+      syncStatus: sync.getStatus(),
+      handsSupported: true,
+      handsActive: handTracker.isActive(),
+      handsStatusText,
+      snapMicActive: snapDetector.isActive(),
+      extraSystemActionsHtml,
+    });
+
+    bindControlCenterEvents(dockEl, store, {
+      onTabChange(tab) {
+        activeTab = tab;
+        renderDock();
+      },
+      onClose() {
+        dockOpen = false;
+        renderDock();
+      },
+      onHome() {
+        onNavigate('#home');
+      },
+      onToggleHands() {
+        void toggleHands();
+      },
+      onToggleMic() {
+        void toggleMic();
+      },
+    });
+
+    dockEl.querySelector('#btn-sim-occlude')?.addEventListener('click', () => {
+      soundFx.play('tick');
+      anchorVisible = !anchorVisible;
+      simProvider.setAnchorVisible(anchorVisible);
+      phoneBody.visible = anchorVisible;
+      phoneScreen.visible = anchorVisible;
+      renderDock();
+    });
+
+    dockEl.querySelector('#btn-sim-open-base')?.addEventListener('click', () => {
+      window.open(`${location.origin}${location.pathname}#base`, '_blank', 'noopener');
+    });
+  };
+
+  syncQuickPills();
+
+  orbBtn.addEventListener('click', () => {
+    store.toggleOrbMode();
+  });
+
+  micBtn.addEventListener('click', () => {
+    soundFx.play('tick');
+    void toggleMic();
+  });
+
+  handsBtn.addEventListener('click', () => {
+    soundFx.play('tick');
+    void toggleHands();
+  });
+
+  root.querySelector('#btn-sim-pip-close')?.addEventListener('click', () => {
+    soundFx.play('tick');
+    stopHands();
+  });
+
+  settingsBtn.addEventListener('click', () => {
+    soundFx.play('tick');
+    dockOpen = !dockOpen;
+    renderDock();
+  });
+
+  root.querySelector('#btn-sim-home')?.addEventListener('click', () => {
+    onNavigate('#home');
+  });
+
+  const onKeyDown = (ev: KeyboardEvent) => {
+    const target = ev.target as HTMLElement | null;
+    if (
+      target &&
+      (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT' || target.isContentEditable)
+    ) {
+      return;
+    }
+    if (ev.metaKey || ev.ctrlKey || ev.altKey) return;
+    const key = ev.key.toLowerCase();
+    if (key === 'o') {
+      ev.preventDefault();
+      store.toggleOrbMode();
+    } else if (key === 'm') {
+      ev.preventDefault();
+      void toggleMic();
+    } else if (key === 'h') {
+      ev.preventDefault();
+      void toggleHands();
+    } else if (key === 'escape' && dockOpen) {
+      dockOpen = false;
+      renderDock();
+    }
+  };
+  window.addEventListener('keydown', onKeyDown);
 
   canvasEl.addEventListener(
     'pointerdown',
@@ -315,6 +629,13 @@ export function mountSimulatorMode(
       downY = ev.clientY;
       const hit = holoScene.pickTargetAt(ev.clientX, ev.clientY, camera);
       if (!hit) return;
+
+      if (store.getState().orbMode || hit.widgetId === '__orb-core__') {
+        ev.stopImmediatePropagation();
+        orbTapped = true;
+        store.toggleOrbMode();
+        return;
+      }
 
       const w = store.getState().widgets.find((item) => item.id === hit.widgetId);
       if (!w) return;
@@ -385,14 +706,19 @@ export function mountSimulatorMode(
   });
 
   const endSimDrag = (ev: PointerEvent) => {
+    if (orbTapped) {
+      orbTapped = false;
+      return;
+    }
     if (draggingWidgetId && ev.pointerId === dragPointerId) {
       draggingWidgetId = null;
       dragPointerId = null;
       simDragMode = 'none';
       controls.enabled = true;
-      renderDock();
+      if (dockOpen) renderDock();
       return;
     }
+    if (store.getState().orbMode) return;
     if (Math.hypot(ev.clientX - downX, ev.clientY - downY) > 6) return;
     const picked = holoScene.pickWidgetAt(ev.clientX, ev.clientY, camera);
     store.selectWidget(picked);
@@ -408,13 +734,26 @@ export function mountSimulatorMode(
   });
 
   const unsubStore = store.subscribe((st) => {
-    const style = applyStyleCssVars(st.styleId);
+    const style = syncUiTheme(st.styleId);
     keyLight.color.set(style.primaryHex);
     fillLight.color.set(style.secondaryHex);
+
+    if (st.styleId !== lastStyleId) {
+      lastStyleId = st.styleId;
+      holoScene.triggerThemeWave();
+    }
+    if (st.orbMode !== lastOrbMode) {
+      lastOrbMode = st.orbMode;
+      soundFx.play(st.orbMode ? 'converge' : 'diverge');
+    }
+
     holoScene.syncState(st);
-    syncTopButtons();
+    syncQuickPills();
+
     if (
+      dockOpen &&
       !draggingWidgetId &&
+      !handGrabWidgetId &&
       document.activeElement?.tagName !== 'TEXTAREA' &&
       document.activeElement?.tagName !== 'INPUT'
     ) {
@@ -457,11 +796,14 @@ export function mountSimulatorMode(
       cameraDistanceM: tracking.cameraDistanceM,
       peerStatus: sync.getStatus(),
     });
+    liveFps = telemetry.fps;
 
-    statusDot.className = `status-dot ${anchorVisible ? 'locked' : 'expanded'}`;
-    statusTxt.textContent = anchorVisible ? 'ANCHOR LOCKED' : 'WORLD EXPANDED';
+    statusDot.className = `status-dot ${
+      stNow.orbMode ? 'orb' : anchorVisible ? 'locked' : 'expanded'
+    }`;
+    statusTxt.textContent = stNow.orbMode ? 'ORB' : anchorVisible ? 'LOCKED' : 'EXPANDED';
     fpsTxt.textContent = `${telemetry.fps} FPS`;
-    tagsTxt.textContent = `${tracking.visibleTags}/4 TAGS`;
+    tagsTxt.textContent = `${tracking.visibleTags}/4`;
     linkTxt.textContent = sync.getStatus().toUpperCase();
 
     renderer.render(holoScene.scene, camera);
@@ -471,9 +813,15 @@ export function mountSimulatorMode(
   return {
     dispose() {
       disposed = true;
+      if (toastTimer) clearTimeout(toastTimer);
       cancelAnimationFrame(rafId);
       window.removeEventListener('resize', resize);
+      window.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       unsubStore();
+      handTracker.stop();
+      handOverlay.dispose();
+      snapDetector.stop();
       controls.dispose();
       deskGeo.dispose();
       deskMat.dispose();

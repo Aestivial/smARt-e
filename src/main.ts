@@ -1,15 +1,15 @@
 import './ui/styles.css';
 import { HoloStore } from './core/store';
 import { SyncTransport } from './core/sync';
-import { applyStyleCssVars } from './render/styles';
+import type { StylePresetId } from './core/types';
 import { mountBaseMode, type ModeController } from './ui/baseMode';
-import { renderStyleChips } from './ui/controlsHelper';
+import { ICONS, renderStyleChips, syncUiTheme } from './ui/controlsHelper';
 import { mountSimulatorMode } from './ui/simulatorMode';
 import { mountViewerMode } from './ui/viewerMode';
 
 const appEl = document.querySelector<HTMLDivElement>('#app')!;
 const store = new HoloStore();
-applyStyleCssVars(store.getState().styleId);
+syncUiTheme(store.getState().styleId);
 
 let currentMode: ModeController | null = null;
 let suppressBroadcast = false;
@@ -22,7 +22,7 @@ const sync = new SyncTransport({
   },
   onStatus(status) {
     if (status === 'connected' && sync.getRole() === 'host') {
-      // Host (Base Phone) is authoritative on connect so viewer's stale localStorage cannot overwrite live layout/aspect.
+      // Host (Base Phone) is authoritative on connect so viewer's stale localStorage cannot overwrite live layout.
       sync.send({ type: 'STATE_SNAPSHOT', payload: store.getState() });
     }
   },
@@ -51,41 +51,50 @@ function mountHomeMode(): ModeController {
           <header class="home-hero">
             <div class="home-emblem" aria-hidden="true">
               <svg viewBox="0 0 100 100" fill="none">
-                <circle cx="50" cy="50" r="44" stroke="var(--holo-primary)" stroke-width="1.5" stroke-dasharray="12 6" opacity="0.7" />
-                <circle cx="50" cy="50" r="33" stroke="var(--holo-secondary)" stroke-width="3" stroke-dasharray="18 8" opacity="0.88" />
-                <circle cx="50" cy="50" r="20" stroke="var(--holo-primary)" stroke-width="2" />
-                <circle cx="50" cy="50" r="7" fill="var(--holo-accent)" />
+                <circle cx="50" cy="50" r="45" stroke="var(--holo-primary)" stroke-width="1.2" stroke-dasharray="10 7" opacity="0.65" />
+                <circle cx="50" cy="50" r="33" stroke="var(--holo-secondary)" stroke-width="2.4" stroke-dasharray="16 9" opacity="0.88" />
+                <circle cx="50" cy="50" r="19" stroke="var(--holo-primary)" stroke-width="1.8" />
+                <circle cx="50" cy="50" r="5.5" fill="var(--holo-accent)" />
               </svg>
             </div>
             <div>
-              <h1 class="home-title">J.A.R.V.I.S. HOLODECK</h1>
+              <span class="home-eyebrow">smARt-e // Spatial OS</span>
+              <h1 class="home-title">HoloDeck</h1>
               <p class="home-subtitle">
-                Lightweight dual-phone WebAR workspace. Anchor a live Stark hologram onto your secondary phone screen,
-                then expand it across your entire table in real time.
+                Dual-phone WebAR workspace with real-time hand tracking, acoustic finger-snap Orb collapse, and low-latency table sync.
               </p>
             </div>
           </header>
 
           <section class="mode-grid" aria-label="Launch modes">
             <button class="mode-card" id="btn-launch-view">
-              <span class="mode-card-tag">PHONE 01 · PRIMARY</span>
+              <div class="mode-card-head">
+                <span class="mode-card-icon">${ICONS.ar}</span>
+                <span class="mode-card-tag">Phone 01 · AR</span>
+              </div>
               <h2>AR Viewer</h2>
-              <p>Open Android Chrome AR, scan your table surface, tap Lock Anchor, then tap, drag, or pinch-resize floating widgets (±25%).</p>
-              <span class="mode-card-cta">LAUNCH AR →</span>
+              <p>WebXR ARCore table lock with direct touch, Orb collapse, and native Snap Mic control.</p>
+              <span class="mode-card-cta">Launch AR ${ICONS.arrowRight}</span>
             </button>
 
             <button class="mode-card" id="btn-launch-base">
-              <span class="mode-card-tag">PHONE 02 · EMITTER</span>
+              <div class="mode-card-head">
+                <span class="mode-card-icon">${ICONS.base}</span>
+                <span class="mode-card-tag">Phone 02 · Pad</span>
+              </div>
               <h2>Base Pad</h2>
-              <p>Displays the illuminated Arc Reactor emitter pad, 4-corner tracking tags, QR pairing code, and live touch controller.</p>
-              <span class="mode-card-cta">ACTIVATE EMITTER →</span>
+              <p>Illuminated 4-corner emitter slab with QR pairing and a sleek live companion bar.</p>
+              <span class="mode-card-cta">Open Emitter ${ICONS.arrowRight}</span>
             </button>
 
             <button class="mode-card" id="btn-launch-sim">
-              <span class="mode-card-tag">DESKTOP SANDBOX</span>
-              <h2>Table Simulator</h2>
-              <p>Preview, orbit 360°, test styles, add/nudge widgets, and test two-tab Base ↔ Table sync with zero hardware required.</p>
-              <span class="mode-card-cta">OPEN WORKBENCH →</span>
+              <div class="mode-card-head">
+                <span class="mode-card-icon">${ICONS.cube}</span>
+                <span class="mode-card-tag">Desktop · 3D</span>
+              </div>
+              <h2>Workbench</h2>
+              <p>Orbit the live desk in 3D, test themes, and run webcam Hand Tracking + Snap Mic.</p>
+              <span class="mode-card-cta">Open Sandbox ${ICONS.arrowRight}</span>
             </button>
           </section>
 
@@ -95,7 +104,7 @@ function mountHomeMode(): ModeController {
             </div>
             <div class="home-join">
               <input class="hud-input" id="input-home-room" maxlength="6" placeholder="ROOM" aria-label="Room pairing code" />
-              <button class="hud-btn primary" id="btn-home-join">Join AR</button>
+              <button class="hud-btn primary small" id="btn-home-join">Join AR</button>
             </div>
           </footer>
         </div>
@@ -108,16 +117,21 @@ function mountHomeMode(): ModeController {
 
     appEl.querySelectorAll<HTMLButtonElement>('[data-style]').forEach((btn) => {
       btn.addEventListener('click', () => {
-        const styleId = btn.dataset.style as Parameters<typeof store.setStyle>[0];
+        const styleId = btn.dataset.style as StylePresetId;
         if (styleId) {
           store.setStyle(styleId);
-          applyStyleCssVars(styleId);
+          syncUiTheme(styleId);
           render();
         }
       });
     });
 
     const roomInput = appEl.querySelector<HTMLInputElement>('#input-home-room');
+    roomInput?.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') {
+        appEl.querySelector<HTMLButtonElement>('#btn-home-join')?.click();
+      }
+    });
     appEl.querySelector('#btn-home-join')?.addEventListener('click', () => {
       const code = (roomInput?.value || '').trim().toUpperCase();
       if (code) {
