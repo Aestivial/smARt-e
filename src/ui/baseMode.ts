@@ -2,14 +2,15 @@ import { soundFx } from '../core/soundFx';
 import type { HoloStore } from '../core/store';
 import type { SyncTransport } from '../core/sync';
 import type { SyncStatus } from '../core/types';
-import { applyStyleCssVars, STYLE_PRESETS } from '../render/styles';
+import { STYLE_PRESETS } from '../render/styles';
 import { drawEmitterPad } from '../tracking/boardConfig';
 import {
-  bindCommonControlEvents,
+  bindControlCenterEvents,
   escapeHtml,
-  renderDeckControls,
-  renderStyleChips,
-  renderWidgetButtons,
+  ICONS,
+  renderControlCenter,
+  syncUiTheme,
+  type SettingsTab,
 } from './controlsHelper';
 
 export interface ModeController {
@@ -25,26 +26,60 @@ export function mountBaseMode(
   root.innerHTML = `
     <div class="base-stage" id="base-stage">
       <canvas class="base-canvas" id="base-emitter-canvas"></canvas>
-      <button class="hud-btn primary base-pill-toggle" id="btn-base-controls">
-        Controls · <span class="mono" id="base-room-pill">----</span>
-      </button>
-      <div class="base-drawer" id="base-drawer" hidden></div>
+
+      <nav class="pill-dock base-companion-bar" id="base-companion-bar" aria-label="Companion controls">
+        <button class="hud-pill" id="btn-base-orb" title="Collapse or expand Orb">
+          ${ICONS.orb}<span class="pill-label-hide-sm">Orb</span>
+        </button>
+        <button class="hud-pill" id="btn-base-power" title="Toggle emitter power">
+          ${ICONS.power}<span class="pill-label-hide-sm">Power</span>
+        </button>
+        <button class="hud-pill" id="btn-base-deck" title="Toggle Deck or Table layout">
+          ${ICONS.deck}<span class="pill-label-hide-sm">Deck</span>
+        </button>
+        <span class="pill-sep" aria-hidden="true"></span>
+        <button class="hud-pill" id="btn-base-controls" aria-expanded="false">
+          ${ICONS.settings}<span class="mono" id="base-room-pill">----</span>
+        </button>
+      </nav>
+
+      <aside class="base-drawer" id="base-drawer" aria-label="Base companion settings" hidden></aside>
     </div>
   `;
 
   const canvas = root.querySelector<HTMLCanvasElement>('#base-emitter-canvas')!;
   const ctx = canvas.getContext('2d')!;
+  const orbBtn = root.querySelector<HTMLButtonElement>('#btn-base-orb')!;
+  const powerBtn = root.querySelector<HTMLButtonElement>('#btn-base-power')!;
+  const deckBtn = root.querySelector<HTMLButtonElement>('#btn-base-deck')!;
   const toggleBtn = root.querySelector<HTMLButtonElement>('#btn-base-controls')!;
   const drawer = root.querySelector<HTMLDivElement>('#base-drawer')!;
   const roomPill = root.querySelector<HTMLSpanElement>('#base-room-pill')!;
 
   let drawerOpen = false;
+  let activeTab: SettingsTab = 'scene';
   let disposed = false;
   let roomCode = '';
   let qrSvg = '';
   let syncStatus: SyncStatus = sync.getStatus();
+  let lastOrbMode = store.getState().orbMode;
   let wakeLock: { release: () => Promise<void> } | null = null;
   let rafId = 0;
+
+  syncUiTheme(store.getState().styleId);
+
+  const syncCompanionBar = () => {
+    const st = store.getState();
+    orbBtn.classList.toggle('active-warn', !!st.orbMode);
+    orbBtn.setAttribute('aria-pressed', String(!!st.orbMode));
+    powerBtn.classList.toggle('active', st.powered);
+    powerBtn.setAttribute('aria-pressed', String(st.powered));
+    deckBtn.classList.toggle('active', st.layoutMode === 'deck');
+    deckBtn.setAttribute('aria-pressed', String(st.layoutMode === 'deck'));
+    toggleBtn.classList.toggle('active', drawerOpen);
+    toggleBtn.setAttribute('aria-expanded', String(drawerOpen));
+  };
+  syncCompanionBar();
 
   // Keep Base Phone screen awake during hologram sessions and re-acquire when returning to tab.
   const requestWakeLock = async () => {
@@ -96,10 +131,9 @@ export function mountBaseMode(
     const h = Math.max(1, canvas.clientHeight || window.innerHeight);
     canvas.width = Math.round(w * dpr);
     canvas.height = Math.round(h * dpr);
-    const aspect = h / w;
-    const clampedAspect = Math.max(0.4, Math.min(2.6, aspect));
-    if (Math.abs(clampedAspect - store.getState().baseScreenAspect) > 0.03) {
-      store.setBaseDimensions(store.getState().baseScreenWidthM, clampedAspect);
+    const aspect = Math.max(0.4, Math.min(2.6, h / w));
+    if (Math.abs(aspect - store.getState().baseScreenAspect) > 0.03) {
+      store.setBaseDimensions(store.getState().baseScreenWidthM, aspect);
     }
   };
   resize();
@@ -108,110 +142,76 @@ export function mountBaseMode(
   const isInteractingWithInput = () => {
     const el = document.activeElement as HTMLInputElement | HTMLTextAreaElement | null;
     if (!el || !drawer.contains(el)) return false;
-    return el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && el.type === 'range') || (el.tagName === 'INPUT' && el.type === 'text');
+    return (
+      el.tagName === 'TEXTAREA' ||
+      (el.tagName === 'INPUT' && el.type === 'range') ||
+      (el.tagName === 'INPUT' && el.type === 'text')
+    );
   };
 
   const renderDrawer = () => {
+    drawer.hidden = !drawerOpen;
+    syncCompanionBar();
+    if (!drawerOpen) return;
+
     const st = store.getState();
-    const noteWidget = st.widgets.find((w) => w.type === 'note');
     const joinUrl = `${location.origin}${location.pathname}?room=${encodeURIComponent(roomCode)}#view`;
 
-    drawer.innerHTML = `
-      <div class="dock-header">
-        <span class="dock-title">Base Emitter · Dock</span>
-        <div style="display:flex;gap:6px">
-          <button class="hud-btn small" id="btn-base-home">Home</button>
-          <button class="hud-btn small" id="btn-base-close">Hide</button>
-        </div>
-      </div>
-
+    const pairSectionHtml = `
       <div class="qr-box">
         <div class="qr-preview">${qrSvg || '<span class="mono" style="color:#000;font-size:10px">QR</span>'}</div>
         <div style="display:flex;flex-direction:column;gap:2px;min-width:0">
-          <span class="mono" style="font-size:10px;color:var(--text-muted)">VIEWER PAIR CODE</span>
+          <span class="mono" style="font-size:10px;color:var(--text-muted)">PAIR CODE</span>
           <span class="room-code-big">${escapeHtml(roomCode || '----')}</span>
-          <span class="mono" id="base-sync-status" style="font-size:10px;color:var(--holo-secondary)">${escapeHtml(syncStatus.toUpperCase())}</span>
-          <a href="${escapeHtml(joinUrl)}" target="_blank" rel="noopener" class="mono" style="font-size:10px;color:var(--holo-primary)">Open Viewer Tab ↗</a>
-        </div>
-      </div>
-
-      <div class="dock-section">
-        <div class="section-label"><span>Emitter &amp; Deck</span></div>
-        ${renderDeckControls(st)}
-      </div>
-
-      <div class="dock-section">
-        <div class="section-label"><span>Style Preset</span></div>
-        <div class="style-strip">${renderStyleChips(st.styleId)}</div>
-      </div>
-
-      <div class="dock-section">
-        <div class="section-label"><span>Add Widget to Table</span></div>
-        <div class="btn-grid-3">${renderWidgetButtons()}</div>
-      </div>
-
-      ${
-        noteWidget
-          ? `<div class="dock-section">
-              <div class="section-label"><span>Live Floating Note</span></div>
-              <textarea class="hud-textarea" id="base-note-input" rows="2">${escapeHtml(
-                String(noteWidget.config?.text ?? ''),
-              )}</textarea>
-            </div>`
-          : ''
-      }
-
-      <div class="dock-section">
-        <div class="section-label">
-          <span>Table Expansion</span>
-          <span class="mono" data-readout="table-scale">${st.tableScale.toFixed(2)}×</span>
-        </div>
-        <input class="hud-range" id="input-table-scale" type="range" min="0.55" max="1.8" step="0.05" value="${st.tableScale}" />
-        <div class="section-label">
-          <span>Base Screen Width</span>
-          <span class="mono" data-readout="screen-mm">${Math.round(st.baseScreenWidthM * 1000)} mm</span>
-        </div>
-        <input class="hud-range" id="input-screen-mm" type="range" min="50" max="140" step="1" value="${Math.round(
-          st.baseScreenWidthM * 1000,
-        )}" />
-        <div class="btn-grid-3">
-          <button class="hud-btn small" data-mm="61">61mm</button>
-          <button class="hud-btn small" data-mm="68">68mm</button>
-          <button class="hud-btn small" data-mm="75">75mm</button>
-        </div>
-      </div>
-
-      <div class="dock-section">
-        <div class="btn-grid">
-          <button class="hud-btn small" id="btn-base-reanchor">Re-anchor</button>
-          <button class="hud-btn small" id="btn-reset-layout">Reset Layout</button>
-        </div>
-        <div class="mono" style="font-size:10px;color:var(--text-muted);line-height:1.35">
-          TIP: Set screen brightness to ~60–70% and keep this panel hidden while locking the camera onto the 4 corner markers.
+          <span class="mono" id="base-sync-status" style="font-size:10px;color:var(--holo-secondary)">${escapeHtml(
+            syncStatus.toUpperCase(),
+          )}</span>
+          <a href="${escapeHtml(joinUrl)}" target="_blank" rel="noopener" class="mono" style="font-size:10px;color:var(--holo-primary)">Open Viewer ↗</a>
         </div>
       </div>
     `;
 
-    bindCommonControlEvents(drawer, store);
+    const extraSystemActionsHtml = `
+      <div class="btn-grid-2">
+        <button class="hud-btn small" id="btn-base-reanchor">${ICONS.relock}<span>Re-anchor</span></button>
+        <button class="hud-btn small" id="btn-base-open-view">Viewer Tab ↗</button>
+      </div>
+      <div class="base-tip">Keep brightness at ~60–70% and hide this panel while locking the AR camera onto the 4 corner markers.</div>
+    `;
 
-    drawer.querySelector<HTMLButtonElement>('#btn-base-close')?.addEventListener('click', () => {
-      drawerOpen = false;
-      drawer.hidden = true;
+    drawer.innerHTML = renderControlCenter({
+      title: 'Base Emitter',
+      subtitle: `ROOM ${roomCode || '----'} · ${syncStatus.toUpperCase()}`,
+      activeTab,
+      state: st,
+      syncStatus,
+      pairSectionHtml,
+      extraSystemActionsHtml,
+      showBaseCalibration: true,
+      showWidgetList: false,
     });
-    drawer.querySelector<HTMLButtonElement>('#btn-base-home')?.addEventListener('click', () => {
-      onNavigate('#home');
+
+    bindControlCenterEvents(drawer, store, {
+      onTabChange(tab) {
+        activeTab = tab;
+        renderDrawer();
+      },
+      onClose() {
+        drawerOpen = false;
+        renderDrawer();
+      },
+      onHome() {
+        onNavigate('#home');
+      },
     });
+
     drawer.querySelector<HTMLButtonElement>('#btn-base-reanchor')?.addEventListener('click', () => {
+      soundFx.play('tick');
       store.requestReanchor();
     });
 
-    const noteInput = drawer.querySelector<HTMLTextAreaElement>('#base-note-input');
-    noteInput?.addEventListener('input', () => {
-      if (!noteWidget) return;
-      store.upsertWidget({
-        ...noteWidget,
-        config: { ...noteWidget.config, text: noteInput.value },
-      });
+    drawer.querySelector<HTMLButtonElement>('#btn-base-open-view')?.addEventListener('click', () => {
+      window.open(joinUrl, '_blank', 'noopener');
     });
 
     const mmSlider = drawer.querySelector<HTMLInputElement>('#input-screen-mm');
@@ -223,16 +223,32 @@ export function mountBaseMode(
     });
     drawer.querySelectorAll<HTMLButtonElement>('[data-mm]').forEach((b) => {
       b.addEventListener('click', () => {
+        soundFx.play('tick');
         store.setBaseDimensions(Number(b.dataset.mm) / 1000, store.getState().baseScreenAspect);
       });
     });
   };
 
+  orbBtn.addEventListener('click', () => {
+    store.toggleOrbMode();
+  });
+
+  powerBtn.addEventListener('click', () => {
+    const next = !store.getState().powered;
+    soundFx.play(next ? 'boot' : 'shutdown');
+    store.setPowered(next);
+  });
+
+  deckBtn.addEventListener('click', () => {
+    const next = store.getState().layoutMode === 'deck' ? 'table' : 'deck';
+    soundFx.play(next === 'table' ? 'deploy' : 'recall');
+    store.setLayoutMode(next);
+  });
+
   toggleBtn.addEventListener('click', () => {
     soundFx.play('tick');
     drawerOpen = !drawerOpen;
-    drawer.hidden = !drawerOpen;
-    if (drawerOpen) renderDrawer();
+    renderDrawer();
   });
 
   // Touch swipe controller on emitter pad when drawer is closed:
@@ -275,7 +291,12 @@ export function mountBaseMode(
   });
 
   const unsubStore = store.subscribe((st) => {
-    applyStyleCssVars(st.styleId);
+    syncUiTheme(st.styleId);
+    if (st.orbMode !== lastOrbMode) {
+      lastOrbMode = st.orbMode;
+      soundFx.play(st.orbMode ? 'converge' : 'diverge');
+    }
+    syncCompanionBar();
     if (drawerOpen && !isInteractingWithInput()) {
       renderDrawer();
     }
