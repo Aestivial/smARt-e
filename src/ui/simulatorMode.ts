@@ -1,13 +1,12 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
-import { SnapAudioDetector } from '../core/snapAudio';
 import { soundFx } from '../core/soundFx';
 import { stepWidgetScale, type HoloStore } from '../core/store';
 import type { SyncTransport } from '../core/sync';
 import { STYLE_PRESETS } from '../render/styles';
-import { HoloScene } from '../render/holoScene';
+import { HoloScene, ORB_WIDGET_ID } from '../render/holoScene';
 import { drawEmitterPad } from '../tracking/boardConfig';
-import type { HandFrameState } from '../tracking/handGestures';
+import { estimateHandDepthM, type HandFrameState } from '../tracking/handGestures';
 import { HandOverlay } from '../tracking/handOverlay';
 import { HandTracker } from '../tracking/handTracker';
 import { SimulatorProvider } from '../tracking/simulatorProvider';
@@ -20,9 +19,13 @@ import {
   type SettingsTab,
 } from './controlsHelper';
 
+const HAND_IDLE_CLEAR_MS = 450;
+const HOVER_DEPTH_TOLERANCE_M = 0.22;
+
 /**
  * Full 3D desktop tabletop workbench with live Base Phone slab, tabbed Control Center,
- * webcam Hand Tracking overlay (pinch-drag, two-hand scale, snap-to-Orb), and acoustic Snap Mic.
+ * webcam Hand Tracking + 3D occlusion + translucent hand shell (pinch-drag, two-hand scale,
+ * and pure-vision finger-snap Orb control).
  */
 export function mountSimulatorMode(
   root: HTMLElement,
@@ -49,10 +52,7 @@ export function mountSimulatorMode(
             <button class="hud-pill" id="btn-sim-orb" title="Collapse or expand Orb (O)">
               ${ICONS.orb}<span class="pill-label-hide-sm">Orb</span>
             </button>
-            <button class="hud-pill" id="btn-sim-mic" title="Acoustic snap detector (M)">
-              ${ICONS.mic}<span class="pill-label-hide-sm">Snap Mic</span>
-            </button>
-            <button class="hud-pill" id="btn-sim-hands" title="Webcam hand tracking (H)">
+            <button class="hud-pill" id="btn-sim-hands" title="Hand tracking (H)">
               ${ICONS.hand}<span class="pill-label-hide-sm">Hands</span>
             </button>
             <span class="pill-sep" aria-hidden="true"></span>
@@ -80,7 +80,7 @@ export function mountSimulatorMode(
       </div>
 
       <div class="sim-badge-row" id="sim-hint-row">
-        <div class="sim-badge">O Orb · M Mic · H Hands · Drag Move · Corner ±25%</div>
+        <div class="sim-badge">O Orb · H Hands · Drag Move · Corner ±25% · Snap Orb</div>
       </div>
 
       <aside class="dock-panel" id="sim-dock" aria-label="Control center" hidden></aside>
@@ -101,7 +101,6 @@ export function mountSimulatorMode(
   const tagsTxt = root.querySelector<HTMLSpanElement>('#sim-tags')!;
   const linkTxt = root.querySelector<HTMLSpanElement>('#sim-link')!;
   const orbBtn = root.querySelector<HTMLButtonElement>('#btn-sim-orb')!;
-  const micBtn = root.querySelector<HTMLButtonElement>('#btn-sim-mic')!;
   const handsBtn = root.querySelector<HTMLButtonElement>('#btn-sim-hands')!;
   const settingsBtn = root.querySelector<HTMLButtonElement>('#btn-sim-settings')!;
   const dockEl = root.querySelector<HTMLDivElement>('#sim-dock')!;
@@ -196,9 +195,12 @@ export function mountSimulatorMode(
 
   let handsStatusText = '21-landmark pinch & snap';
   let handsStarting = false;
-  let micStarting = false;
+  let lastHandFrameMs = 0;
+  let lastHandDepthM: number | null = null;
+  let lastDiagUpdateMs = 0;
+  let lastHoveredWidgetId: string | null = null;
 
-  // Pointer & Hand drag states (shared clean step math).
+  // Pointer & Hand drag states.
   let downX = 0;
   let downY = 0;
   let draggingWidgetId: string | null = null;
@@ -227,6 +229,13 @@ export function mountSimulatorMode(
     }, ms);
   };
 
+  const getHandDiagText = (): string => {
+    const hz = handTracker.isActive() ? `${Math.round(handTracker.getFps())} Hz` : '0 Hz';
+    const occ = handTracker.isActive() ? 'Occlusion ON' : 'Occlusion OFF';
+    const depth = lastHandDepthM !== null ? `${lastHandDepthM.toFixed(2)}m` : '—';
+    return `Hand Cam · ${hz} · ${occ} · ${depth}`;
+  };
+
   const applySimScaleStep = (widgetId: string, dir: 1 | -1) => {
     const w = store.getState().widgets.find((item) => item.id === widgetId);
     if (!w) return;
@@ -238,26 +247,58 @@ export function mountSimulatorMode(
     showToast(`${w.label}: ${next.toFixed(2)}×`, 950);
   };
 
-  const snapDetector = new SnapAudioDetector(() => {
-    if (disposed) return;
-    soundFx.play('snap');
-    store.toggleOrbMode();
-    showToast(store.getState().orbMode ? 'Snap → Orb collapsed' : 'Snap → Table expanded', 1400);
-  });
+  const clearHandState = () => {
+    holoScene.clearHandOcclusion();
+    handOverlay.clear();
+    lastHandDepthM = null;
+    lastHoveredWidgetId = null;
+  };
 
   const handleHandFrame = (frame: HandFrameState) => {
     if (disposed) return;
     const stNow = store.getState();
     const style = STYLE_PRESETS[stNow.styleId] ?? STYLE_PRESETS['bpad-glass'];
-    // HandTracker uses mirror: true (coords already mirrored to screen space), so omit mirror here.
+    const vw = Math.max(1, window.innerWidth);
+    const vh = Math.max(1, window.innerHeight);
+
+    if (frame.landmarks.length === 0) {
+      clearHandState();
+      return;
+    }
+
+    lastHandFrameMs = performance.now();
+    const depthsM = frame.landmarks.map((hand) =>
+      estimateHandDepthM(hand, camera.projectionMatrix.elements, vw, vh),
+    );
+    lastHandDepthM = depthsM[0] ?? frame.cursor?.depthM ?? null;
+
+    // 1. Real 3D WebGL depth occlusion + Fresnel hand shell.
+    holoScene.updateHandOcclusion(frame.landmarks, depthsM, camera);
+
+    // 2. Meta Quest-style 2D translucent overlay (HandTracker uses mirror: true, so omit mirror here).
     handOverlay.render(frame, {
       primary: style.primaryHex,
       secondary: style.secondaryHex,
       accent: style.accentHex,
     });
 
-    const vw = window.innerWidth;
-    const vh = Math.max(1, window.innerHeight);
+    // Subtle hover poke pulse when fingertip reaches close to a widget.
+    if (frame.cursor && !frame.cursor.pinching && !handGrabWidgetId) {
+      const hoverHit = holoScene.pickTargetAt(frame.cursor.x * vw, frame.cursor.y * vh, camera);
+      if (hoverHit && lastHandDepthM !== null) {
+        const wDepth = holoScene.getWidgetDepthM(hoverHit.widgetId, camera);
+        if (wDepth !== null && Math.abs(lastHandDepthM - wDepth) < HOVER_DEPTH_TOLERANCE_M) {
+          if (hoverHit.widgetId !== lastHoveredWidgetId) {
+            lastHoveredWidgetId = hoverHit.widgetId;
+            holoScene.triggerTapFeedback(hoverHit.widgetId);
+          }
+        } else {
+          lastHoveredWidgetId = null;
+        }
+      } else {
+        lastHoveredWidgetId = null;
+      }
+    }
 
     for (const ev of frame.events) {
       const px = ev.x * vw;
@@ -272,7 +313,7 @@ export function mountSimulatorMode(
 
       if (ev.type === 'two-hand-scale' && typeof ev.scaleRatio === 'number') {
         const selId = store.getState().selectedWidgetId;
-        if (!selId) continue;
+        if (!selId || store.getState().orbMode) continue;
         const stepRatio = ev.scaleRatio / Math.max(0.1, lastTwoHandRatio);
         if (stepRatio >= 1.2) {
           applySimScaleStep(selId, 1);
@@ -289,7 +330,7 @@ export function mountSimulatorMode(
         const hit = holoScene.pickTargetAt(px, py, camera);
         if (!hit) continue;
 
-        if (store.getState().orbMode || hit.widgetId === '__orb-core__') {
+        if (store.getState().orbMode || hit.widgetId === ORB_WIDGET_ID) {
           store.toggleOrbMode();
           continue;
         }
@@ -373,7 +414,7 @@ export function mountSimulatorMode(
         handStatusEl.textContent = 'LOADING…';
         handDotEl.className = 'status-dot fallback';
       } else if (status === 'active') {
-        handsStatusText = 'Live 21-landmark tracking';
+        handsStatusText = 'Live 21-landmark + occlusion';
         handStatusEl.textContent = 'HANDS LIVE';
         handDotEl.className = 'status-dot locked';
       } else if (status === 'error' || status === 'unavailable') {
@@ -393,12 +434,9 @@ export function mountSimulatorMode(
   const syncQuickPills = () => {
     const st = store.getState();
     const handsOn = handTracker.isActive();
-    const micOn = snapDetector.isActive();
 
     orbBtn.classList.toggle('active-warn', !!st.orbMode);
     orbBtn.setAttribute('aria-pressed', String(!!st.orbMode));
-    micBtn.classList.toggle('active-ok', micOn || micStarting);
-    micBtn.setAttribute('aria-pressed', String(micOn));
     handsBtn.classList.toggle('active', handsOn || handsStarting);
     handsBtn.setAttribute('aria-pressed', String(handsOn));
     settingsBtn.classList.toggle('active', dockOpen);
@@ -410,7 +448,7 @@ export function mountSimulatorMode(
 
   const stopHands = () => {
     handTracker.stop();
-    handOverlay.clear();
+    clearHandState();
     handsStarting = false;
     handGrabWidgetId = null;
     handDragMode = 'none';
@@ -457,41 +495,9 @@ export function mountSimulatorMode(
     }
   };
 
-  const toggleMic = async () => {
-    if (micStarting) return;
-    if (snapDetector.isActive()) {
-      snapDetector.stop();
-      syncQuickPills();
-      showToast('Snap Mic muted', 1100);
-      if (dockOpen && activeTab === 'system') renderDock();
-      return;
-    }
-    micStarting = true;
-    try {
-      await snapDetector.start();
-      if (disposed || !micStarting) {
-        snapDetector.stop();
-        return;
-      }
-      micStarting = false;
-      syncQuickPills();
-      showToast('Snap Mic listening · Snap fingers to toggle Orb', 2000);
-      if (dockOpen && activeTab === 'system') renderDock();
-    } catch (err) {
-      if (disposed || !micStarting) return;
-      micStarting = false;
-      syncQuickPills();
-      const msg = err instanceof Error ? err.message : 'Mic access denied';
-      showToast(`Snap Mic failed: ${msg}`, 2400);
-    }
-  };
-
   const onVisibilityChange = () => {
     if (document.hidden) {
       stopHands();
-      micStarting = false;
-      snapDetector.stop();
-      syncQuickPills();
     }
   };
   document.addEventListener('visibilitychange', onVisibilityChange);
@@ -532,7 +538,7 @@ export function mountSimulatorMode(
       handsSupported: true,
       handsActive: handTracker.isActive(),
       handsStatusText,
-      snapMicActive: snapDetector.isActive(),
+      handDiagText: getHandDiagText(),
       extraSystemActionsHtml,
     });
 
@@ -550,9 +556,6 @@ export function mountSimulatorMode(
       },
       onToggleHands() {
         void toggleHands();
-      },
-      onToggleMic() {
-        void toggleMic();
       },
     });
 
@@ -574,11 +577,6 @@ export function mountSimulatorMode(
 
   orbBtn.addEventListener('click', () => {
     store.toggleOrbMode();
-  });
-
-  micBtn.addEventListener('click', () => {
-    soundFx.play('tick');
-    void toggleMic();
   });
 
   handsBtn.addEventListener('click', () => {
@@ -614,9 +612,6 @@ export function mountSimulatorMode(
     if (key === 'o') {
       ev.preventDefault();
       store.toggleOrbMode();
-    } else if (key === 'm') {
-      ev.preventDefault();
-      void toggleMic();
     } else if (key === 'h') {
       ev.preventDefault();
       void toggleHands();
@@ -635,7 +630,7 @@ export function mountSimulatorMode(
       const hit = holoScene.pickTargetAt(ev.clientX, ev.clientY, camera);
       if (!hit) return;
 
-      if (store.getState().orbMode || hit.widgetId === '__orb-core__') {
+      if (store.getState().orbMode || hit.widgetId === ORB_WIDGET_ID) {
         ev.stopImmediatePropagation();
         orbTapped = true;
         store.toggleOrbMode();
@@ -749,6 +744,13 @@ export function mountSimulatorMode(
     }
     if (st.orbMode !== lastOrbMode) {
       lastOrbMode = st.orbMode;
+      if (st.orbMode) {
+        handGrabWidgetId = null;
+        handDragMode = 'none';
+        draggingWidgetId = null;
+        simDragMode = 'none';
+        controls.enabled = true;
+      }
       soundFx.play(st.orbMode ? 'converge' : 'diverge');
     }
 
@@ -791,6 +793,17 @@ export function mountSimulatorMode(
       padTex.needsUpdate = true;
     }
 
+    if (lastHandFrameMs > 0 && performance.now() - lastHandFrameMs > HAND_IDLE_CLEAR_MS) {
+      clearHandState();
+      lastHandFrameMs = 0;
+    }
+
+    if (dockOpen && activeTab === 'system' && nowMs - lastDiagUpdateMs > 260) {
+      lastDiagUpdateMs = nowMs;
+      const diagEl = dockEl.querySelector<HTMLElement>('#cc-hand-diag');
+      if (diagEl) diagEl.textContent = getHandDiagText();
+    }
+
     const tracking = simProvider.update(nowMs);
     holoScene.applyTableMatrix(tracking.tableMatrix);
 
@@ -824,9 +837,8 @@ export function mountSimulatorMode(
       window.removeEventListener('keydown', onKeyDown);
       document.removeEventListener('visibilitychange', onVisibilityChange);
       unsubStore();
-      handTracker.stop();
+      stopHands();
       handOverlay.dispose();
-      snapDetector.stop();
       controls.dispose();
       deskGeo.dispose();
       deskMat.dispose();

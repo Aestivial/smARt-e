@@ -12,6 +12,8 @@ import { applyStyleCssVars, STYLE_ORDER, STYLE_PRESETS } from '../render/styles'
 
 export type SettingsTab = 'scene' | 'widgets' | 'system';
 
+export type CameraRotMode = 'auto' | '0' | '90' | '180' | '270';
+
 export const WIDGET_CATALOG: Array<{ type: WidgetType; label: string }> = [
   { type: 'arc-core', label: 'Arc Core' },
   { type: 'globe', label: 'Globe' },
@@ -182,7 +184,8 @@ export interface ControlCenterOptions {
   handsSupported?: boolean;
   handsActive?: boolean;
   handsStatusText?: string;
-  snapMicActive?: boolean;
+  arCamRotMode?: CameraRotMode;
+  handDiagText?: string;
   pairSectionHtml?: string;
   extraSceneActionsHtml?: string;
   extraSystemActionsHtml?: string;
@@ -287,16 +290,24 @@ export function renderControlCenter(opts: ControlCenterOptions): string {
         </div>`
       : '';
 
-    const micRow =
-      typeof opts.snapMicActive === 'boolean'
-        ? `<div class="toggle-row">
-            <div class="toggle-meta">
-              <span class="toggle-name">Snap Mic</span>
-              <span class="toggle-desc">Finger snap toggles Orb</span>
-            </div>
-            <button class="switch-btn" id="btn-cc-mic" role="switch" aria-checked="${opts.snapMicActive}" aria-label="Toggle acoustic snap mic"></button>
-          </div>`
-        : '';
+    const camRotRow = opts.arCamRotMode
+      ? `<div class="control-group">
+          <div class="control-label"><span>AR Cam Orientation</span></div>
+          <div class="seg-rot" role="radiogroup" aria-label="AR camera orientation">
+            ${(['auto', '0', '90', '180', '270'] as CameraRotMode[])
+              .map(
+                (m) => `<button class="seg-tab ${opts.arCamRotMode === m ? 'active' : ''}" role="radio" aria-checked="${
+                  opts.arCamRotMode === m
+                }" data-cam-rot="${m}">${m === 'auto' ? 'Auto' : `${m}°`}</button>`,
+              )
+              .join('')}
+          </div>
+        </div>`
+      : '';
+
+    const diagHtml = opts.handDiagText
+      ? `<div class="diag-line" id="cc-hand-diag">${escapeHtml(opts.handDiagText)}</div>`
+      : '';
 
     const calibrationHtml = opts.showBaseCalibration
       ? `<div class="control-group">
@@ -317,7 +328,8 @@ export function renderControlCenter(opts: ControlCenterOptions): string {
 
     bodyHtml = `
       ${handsRow}
-      ${micRow}
+      ${camRotRow}
+      ${diagHtml}
       <div class="toggle-row">
         <div class="toggle-meta">
           <span class="toggle-name">Sound FX</span>
@@ -379,7 +391,7 @@ export interface ControlCenterCallbacks {
   onClose: () => void;
   onHome: () => void;
   onToggleHands?: () => void;
-  onToggleMic?: () => void;
+  onCamRotChange?: (mode: CameraRotMode) => void;
 }
 
 export function bindControlCenterEvents(
@@ -415,9 +427,14 @@ export function bindControlCenterEvents(
     cbs.onToggleHands?.();
   });
 
-  container.querySelector('#btn-cc-mic')?.addEventListener('click', () => {
-    soundFx.play('tick');
-    cbs.onToggleMic?.();
+  container.querySelectorAll<HTMLButtonElement>('[data-cam-rot]').forEach((rotBtn) => {
+    rotBtn.addEventListener('click', () => {
+      const mode = rotBtn.dataset.camRot as CameraRotMode;
+      if (mode) {
+        soundFx.play('tick');
+        cbs.onCamRotChange?.(mode);
+      }
+    });
   });
 
   bindCommonControlEvents(container, store);

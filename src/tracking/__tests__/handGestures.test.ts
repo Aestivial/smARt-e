@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getHandConnections, HandGestureDetector } from '../handGestures';
+import { estimateHandDepthM, getHandConnections, HandGestureDetector } from '../handGestures';
 import type { HandPoint } from '../handGestures';
 
 /**
@@ -166,39 +166,52 @@ describe('HandGestureDetector', () => {
     }
   });
 
-  it('detects a crisp finger snap within 260ms and enforces >= 750ms cooldown', () => {
+  it('detects a crisp finger snap at 12-18 Hz mobile AR rate, exposes snapCharge, and enforces >= 650ms cooldown', () => {
     const detector = new HandGestureDetector();
     const contactPose = makeHand({
       thumbTipOffset: [-0.22, -0.35],
-      middleTipOffset: [-0.18, -0.30], // d(12,4) ~ 0.064 < 0.42
+      middleTipOffset: [-0.14, -0.25], // d(12,4) ~ 0.128 < 0.48
+      indexTipOffset: [-0.26, -0.95],
+    });
+    const midSnapPose = makeHand({
+      thumbTipOffset: [-0.22, -0.35],
+      middleTipOffset: [-0.12, -0.05], // still in post-contact window
       indexTipOffset: [-0.26, -0.95],
     });
     const snappedPose = makeHand({
       thumbTipOffset: [-0.22, -0.35],
-      middleTipOffset: [-0.08, 0.35], // snaps downward into palm base near wrist/CMC/ring base
+      middleTipOffset: [-0.08, 0.30], // snaps downward toward wrist/palm base
       indexTipOffset: [-0.26, -0.95],
     });
 
-    // Contact arms snap detector.
+    // Contact arms snap detector and exposes snapArmed + snapCharge > 0.
     let s = detector.update([contactPose], ['Right'], 100);
     expect(s.events.some((e) => e.type === 'snap')).toBe(false);
+    expect(s.snapArmed).toBe(true);
+    expect(s.snapCharge ?? 0).toBeGreaterThan(0.5);
 
-    // Rapid snap release 80ms later -> emits snap!
-    s = detector.update([snappedPose], ['Right'], 180);
+    // 14 Hz mobile cadence (~72ms steps): intermediate frame stays armed with snapCharge.
+    s = detector.update([midSnapPose], ['Right'], 172);
+    expect(s.snapArmed).toBe(true);
+
+    // Complete snap 144ms after contact (within 380ms window) -> emits snap!
+    s = detector.update([snappedPose], ['Right'], 244);
     expect(s.events.filter((e) => e.type === 'snap')).toHaveLength(1);
+    expect(s.snapArmed).toBe(false);
+    expect(s.snapCharge).toBe(0);
 
-    // Attempt a second snap 400ms after first snap (within 750ms cooldown) -> suppressed!
-    detector.update([contactPose], ['Right'], 500);
-    s = detector.update([snappedPose], ['Right'], 580);
+    // Attempt a second snap 400ms after first snap (within 650ms cooldown) -> suppressed!
+    detector.update([contactPose], ['Right'], 570);
+    s = detector.update([snappedPose], ['Right'], 644);
     expect(s.events.some((e) => e.type === 'snap')).toBe(false);
 
-    // Attempt another snap after cooldown (180 + 820 = 1000ms) -> fires again!
-    detector.update([contactPose], ['Right'], 920);
-    s = detector.update([snappedPose], ['Right'], 1000);
+    // Attempt another snap after cooldown (244 + 700 = 944ms) -> fires again!
+    detector.update([contactPose], ['Right'], 870);
+    s = detector.update([snappedPose], ['Right'], 944);
     expect(s.events.filter((e) => e.type === 'snap')).toHaveLength(1);
   });
 
-  it('ignores slow waves, slow releases, expired snap windows, and rapid hand-open motions', () => {
+  it('ignores slow waves, slow releases, expired 380ms snap windows, and rapid hand-open motions', () => {
     const detector = new HandGestureDetector();
 
     // 1) Slow wave across the frame with open hand -> zero snaps.
@@ -219,7 +232,7 @@ describe('HandGestureDetector', () => {
       middleTipOffset: [-0.18, -0.30],
     });
     detector.update([contactLeft], ['Right'], 1000);
-    let res = detector.update([contactRight], ['Right'], 1050);
+    let res = detector.update([contactRight], ['Right'], 1066);
     expect(res.events.some((e) => e.type === 'snap')).toBe(false);
 
     // 3) Contact followed by fast hand-open (middle shoots UP away from wrist, not into palm) -> zero snaps.
@@ -229,10 +242,10 @@ describe('HandGestureDetector', () => {
       thumbTipOffset: [-0.22, -0.35],
       middleTipOffset: [0.0, -1.15],
     });
-    res = detector.update([openUp], ['Right'], 1260);
+    res = detector.update([openUp], ['Right'], 1266);
     expect(res.events.some((e) => e.type === 'snap')).toBe(false);
 
-    // 4) Contact followed by snap outside 260ms window -> expired, zero snaps.
+    // 4) Contact followed by snap outside 380ms window -> expired, zero snaps.
     detector.update([contactLeft], ['Right'], 2000);
     const midDrift = makeHand({
       cx: 0.3,
@@ -244,8 +257,8 @@ describe('HandGestureDetector', () => {
       thumbTipOffset: [-0.22, -0.35],
       middleTipOffset: [-0.08, 0.35],
     });
-    detector.update([midDrift], ['Right'], 2150);
-    res = detector.update([snappedLate], ['Right'], 2320); // 320ms after contact
+    detector.update([midDrift], ['Right'], 2200);
+    res = detector.update([snappedLate], ['Right'], 2430); // 430ms after contact
     expect(res.events.some((e) => e.type === 'snap')).toBe(false);
 
     // 5) Contact followed by slow downward curl (below velocity threshold) -> zero snaps.
@@ -257,6 +270,39 @@ describe('HandGestureDetector', () => {
     });
     res = detector.update([slightMove], ['Right'], 3200);
     expect(res.events.some((e) => e.type === 'snap')).toBe(false);
+  });
+
+  it('estimates metric hand depth accurately from palm chord and projection matrix', () => {
+    // 60 deg vFov -> proj[5] = 1/tan(30 deg) = 1.73205, aspect 0.5 (portrait 400x800) -> proj[0] = 3.4641.
+    const proj = [3.4641, 0, 0, 0, 0, 1.73205, 0, 0, 0, 0, -1, -1, 0, 0, -0.1, 0];
+
+    // At scale=1.0, palm dy = 0.20 (ndcY = 0.40) -> depth = 0.088 / (0.40 / 1.73205) ~= 0.381 m.
+    const closeHand = makeHand({ scale: 1.0 });
+    const dClose = estimateHandDepthM(closeHand, proj, 400, 800);
+    expect(dClose).toBeCloseTo(0.381, 2);
+
+    // Half-sized palm on screen -> double the distance (~0.762 m).
+    const farHand = makeHand({ scale: 0.5 });
+    const dFar = estimateHandDepthM(farHand, proj, 400, 800);
+    expect(dFar).toBeCloseTo(dClose * 2, 2);
+
+    // Clamps extreme values cleanly to [0.16, 1.4] m.
+    expect(estimateHandDepthM(makeHand({ scale: 4.0 }), proj, 400, 800)).toBe(0.16);
+    expect(estimateHandDepthM(makeHand({ scale: 0.1 }), proj, 400, 800)).toBe(1.4);
+
+    // Fallback without projection matrix (58 deg vFov) returns plausible depth in bounds.
+    const dFallback = estimateHandDepthM(closeHand, null, 400, 800);
+    expect(dFallback).toBeGreaterThan(0.25);
+    expect(dFallback).toBeLessThan(0.6);
+
+    // Detector populates cursor.depthM when projInfo is passed.
+    const detector = new HandGestureDetector();
+    const state = detector.update([closeHand], ['Right'], 0, {
+      projMatrixElements: proj,
+      viewportW: 400,
+      viewportH: 800,
+    });
+    expect(state.cursor?.depthM).toBeCloseTo(0.381, 2);
   });
 
   it('emits two-hand-scale with accurate scaleRatio when both hands pinch', () => {

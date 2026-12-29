@@ -1,5 +1,5 @@
 import { HandGestureDetector } from './handGestures';
-import type { HandFrameState, HandPoint } from './handGestures';
+import type { HandFrameState, HandPoint, HandProjectionInfo } from './handGestures';
 
 export type HandTrackerStatus = 'idle' | 'loading' | 'active' | 'unavailable' | 'error';
 
@@ -113,6 +113,8 @@ export class HandTracker {
   private lastProcessMs = 0;
   private lastDetectTsMs = -1;
   private lastVideoTime = -1;
+  private fps = 0;
+  private lastFpsSampleMs = -1;
 
   constructor(opts: HandTrackerOptions) {
     this.opts = opts;
@@ -125,6 +127,62 @@ export class HandTracker {
 
   isActive(): boolean {
     return this.active;
+  }
+
+  /** Returns EMA-smoothed inference frame rate (Hz) for HUD diagnostics. */
+  getFps(): number {
+    return this.fps;
+  }
+
+  /**
+   * Loads the MediaPipe HandLandmarker model ONCE without invoking getUserMedia.
+   * Used by WebXR `camera-access` so rear AR camera frames can be fed directly via `processFrame()`.
+   */
+  async loadModelOnly(): Promise<boolean> {
+    if (this.landmarker) {
+      this.active = true;
+      if (this.status !== 'active') {
+        this.setStatus('active', 'Hand tracking active (AR rear camera).');
+      }
+      return true;
+    }
+    if (this.status === 'loading') return false;
+
+    const epoch = ++this.startEpoch;
+    this.setStatus('loading', 'Loading hand tracking model...');
+
+    try {
+      const loaded = await this.initLandmarker(epoch);
+      if (!loaded || epoch !== this.startEpoch) {
+        if (loaded) {
+          try {
+            loaded.landmarker.close();
+          } catch {
+            // Ignore close errors during cancellation.
+          }
+        }
+        return false;
+      }
+
+      this.landmarker = loaded.landmarker;
+      this.detector.reset();
+      this.lastProcessMs = 0;
+      this.lastDetectTsMs = -1;
+      this.lastVideoTime = -1;
+      this.fps = 0;
+      this.lastFpsSampleMs = -1;
+      this.active = true;
+      this.setStatus(
+        'active',
+        loaded.delegateUsed === 'CPU' ? 'Hand tracking active (CPU fallback).' : 'Hand tracking active (AR rear camera).',
+      );
+      return true;
+    } catch (err) {
+      if (epoch !== this.startEpoch) return false;
+      this.cleanupAll();
+      this.setStatus('error', formatError(err));
+      return false;
+    }
   }
 
   async start(stream?: MediaStream): Promise<void> {
@@ -147,7 +205,7 @@ export class HandTracker {
         try {
           activeStream = await navigator.mediaDevices.getUserMedia({
             video: {
-              facingMode: 'user',
+              facingMode: { ideal: 'environment' },
               width: { ideal: 640 },
               height: { ideal: 480 },
             },
@@ -189,70 +247,32 @@ export class HandTracker {
         return;
       }
 
-      // 2) Dynamically load @mediapipe/tasks-vision from jsDelivr ESM CDN (zero npm dep).
-      const mod = (await import(/* @vite-ignore */ MEDIAPIPE_VISION_BUNDLE_URL)) as MediaPipeVisionModule;
-      if (epoch !== this.startEpoch) {
-        this.cleanupVideoAndStream();
-        return;
-      }
-
-      if (!mod?.FilesetResolver || !mod?.HandLandmarker) {
-        throw new Error('MediaPipe Tasks Vision module missing HandLandmarker exports.');
-      }
-
-      const vision = await mod.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
-      if (epoch !== this.startEpoch) {
-        this.cleanupVideoAndStream();
-        return;
-      }
-
-      // 3) Prefer GPU delegate; fall back cleanly to CPU delegate if WebGL/GPU init fails.
-      let landmarker: MediaPipeHandLandmarker;
-      let delegateUsed: 'GPU' | 'CPU' = 'GPU';
-      try {
-        landmarker = await mod.HandLandmarker.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath: HAND_LANDMARKER_MODEL_URL,
-            delegate: 'GPU',
-          },
-          runningMode: 'VIDEO',
-          numHands: 2,
-          minHandDetectionConfidence: 0.55,
-          minHandPresenceConfidence: 0.55,
-          minTrackingConfidence: 0.5,
-        });
-      } catch {
-        delegateUsed = 'CPU';
-        landmarker = await mod.HandLandmarker.createFromOptions(vision, {
-          baseOptions: {
-            modelAssetPath: HAND_LANDMARKER_MODEL_URL,
-            delegate: 'CPU',
-          },
-          runningMode: 'VIDEO',
-          numHands: 2,
-          minHandDetectionConfidence: 0.55,
-          minHandPresenceConfidence: 0.55,
-          minTrackingConfidence: 0.5,
-        });
-      }
-
-      if (epoch !== this.startEpoch) {
-        try {
-          landmarker.close();
-        } catch {
-          // Ignore close errors during cancellation.
+      // 2) Dynamically load @mediapipe/tasks-vision (GPU delegate with CPU fallback).
+      const loaded = await this.initLandmarker(epoch);
+      if (!loaded || epoch !== this.startEpoch) {
+        if (loaded) {
+          try {
+            loaded.landmarker.close();
+          } catch {
+            // Ignore close errors during cancellation.
+          }
         }
         this.cleanupVideoAndStream();
         return;
       }
 
-      this.landmarker = landmarker;
+      this.landmarker = loaded.landmarker;
       this.detector.reset();
       this.lastProcessMs = 0;
       this.lastDetectTsMs = -1;
       this.lastVideoTime = -1;
+      this.fps = 0;
+      this.lastFpsSampleMs = -1;
       this.active = true;
-      this.setStatus('active', delegateUsed === 'CPU' ? 'Hand tracking active (CPU fallback).' : 'Hand tracking active.');
+      this.setStatus(
+        'active',
+        loaded.delegateUsed === 'CPU' ? 'Hand tracking active (CPU fallback).' : 'Hand tracking active.',
+      );
 
       this.scheduleLoop();
     } catch (err) {
@@ -271,7 +291,11 @@ export class HandTracker {
     }
   }
 
-  processFrame(source: HTMLVideoElement | HTMLCanvasElement | ImageBitmap, tsMs: number): void {
+  processFrame(
+    source: HTMLVideoElement | HTMLCanvasElement | ImageBitmap,
+    tsMs: number,
+    projInfo?: HandProjectionInfo,
+  ): void {
     if (!this.landmarker) return;
 
     if (typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement && source.readyState < 2) {
@@ -285,6 +309,15 @@ export class HandTracker {
     const rawTs = Math.round(Number.isFinite(tsMs) ? tsMs : performance.now());
     const monotonicTs = Math.max(this.lastDetectTsMs + 1, rawTs);
     this.lastDetectTsMs = monotonicTs;
+
+    if (this.lastFpsSampleMs >= 0) {
+      const dtMs = monotonicTs - this.lastFpsSampleMs;
+      if (dtMs >= 8 && dtMs <= 2000) {
+        const instFps = 1000 / dtMs;
+        this.fps = this.fps > 0 ? this.fps * 0.8 + instFps * 0.2 : instFps;
+      }
+    }
+    this.lastFpsSampleMs = monotonicTs;
 
     let result: MediaPipeHandLandmarkerResult;
     try {
@@ -301,8 +334,51 @@ export class HandTracker {
 
     const handedness = (result.handedness ?? []).map((cats) => cats[0]?.categoryName ?? cats[0]?.displayName ?? '');
 
-    const frameState = this.detector.update(landmarks, handedness, monotonicTs);
+    const frameState = this.detector.update(landmarks, handedness, monotonicTs, projInfo);
     this.opts.onFrame(frameState);
+  }
+
+  private async initLandmarker(
+    epoch: number,
+  ): Promise<{ landmarker: MediaPipeHandLandmarker; delegateUsed: 'GPU' | 'CPU' } | null> {
+    const mod = (await import(/* @vite-ignore */ MEDIAPIPE_VISION_BUNDLE_URL)) as MediaPipeVisionModule;
+    if (epoch !== this.startEpoch) return null;
+
+    if (!mod?.FilesetResolver || !mod?.HandLandmarker) {
+      throw new Error('MediaPipe Tasks Vision module missing HandLandmarker exports.');
+    }
+
+    const vision = await mod.FilesetResolver.forVisionTasks(MEDIAPIPE_WASM_URL);
+    if (epoch !== this.startEpoch) return null;
+
+    // Prefer GPU delegate; fall back cleanly to CPU delegate if WebGL/GPU init fails.
+    try {
+      const landmarker = await mod.HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: HAND_LANDMARKER_MODEL_URL,
+          delegate: 'GPU',
+        },
+        runningMode: 'VIDEO',
+        numHands: 2,
+        minHandDetectionConfidence: 0.52,
+        minHandPresenceConfidence: 0.5,
+        minTrackingConfidence: 0.48,
+      });
+      return { landmarker, delegateUsed: 'GPU' };
+    } catch {
+      const landmarker = await mod.HandLandmarker.createFromOptions(vision, {
+        baseOptions: {
+          modelAssetPath: HAND_LANDMARKER_MODEL_URL,
+          delegate: 'CPU',
+        },
+        runningMode: 'VIDEO',
+        numHands: 2,
+        minHandDetectionConfidence: 0.52,
+        minHandPresenceConfidence: 0.5,
+        minTrackingConfidence: 0.48,
+      });
+      return { landmarker, delegateUsed: 'CPU' };
+    }
   }
 
   private scheduleLoop(): void {
@@ -399,6 +475,8 @@ export class HandTracker {
     this.lastProcessMs = 0;
     this.lastDetectTsMs = -1;
     this.lastVideoTime = -1;
+    this.fps = 0;
+    this.lastFpsSampleMs = -1;
   }
 
   private setStatus(status: HandTrackerStatus, detail?: string): void {

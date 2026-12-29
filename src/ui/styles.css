@@ -1423,61 +1423,30 @@ a:focus-visible {
   color: var(--text-secondary);
 }
 
-.ar-info-banner {
-  position: absolute;
-  left: 50%;
-  top: max(64px, calc(env(safe-area-inset-top) + 52px));
-  transform: translateX(-50%);
-  width: min(360px, calc(100vw - 28px));
-  padding: 14px 16px;
-  border-radius: var(--radius-md);
-  background: var(--surface-glass-strong);
-  backdrop-filter: var(--glass-blur);
-  -webkit-backdrop-filter: var(--glass-blur);
-  border: 1px solid var(--border-subtle);
-  border-top-color: color-mix(in srgb, var(--holo-secondary) 55%, rgba(255, 255, 255, 0.18));
-  box-shadow: var(--glass-shadow);
-  z-index: 8;
-  display: flex;
-  flex-direction: column;
-  gap: 9px;
-  pointer-events: auto;
-  opacity: 1;
-  transition:
-    opacity var(--dur-panel) var(--ease-snappy),
-    transform var(--dur-panel) var(--ease-snappy),
-    display var(--dur-panel) var(--ease-snappy);
-  transition-behavior: allow-discrete;
+/* AR Cam Orientation 5-way selector & live diagnostics line */
+.seg-rot {
+  display: grid;
+  grid-template-columns: repeat(5, 1fr);
+  gap: 2px;
+  padding: 3px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.045);
+  border: 1px solid rgba(255, 255, 255, 0.07);
 }
 
-@starting-style {
-  .ar-info-banner {
-    opacity: 0;
-  }
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  @starting-style {
-    .ar-info-banner {
-      transform: translate(-50%, -8px);
-    }
-  }
-}
-
-.ar-info-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  font-size: 12.5px;
-  font-weight: 600;
-  color: var(--holo-accent);
-}
-
-.ar-info-body {
-  font-size: 12px;
-  line-height: 1.46;
-  color: var(--text-secondary);
+.diag-line {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  font-variant-numeric: tabular-nums;
+  letter-spacing: 0.03em;
+  color: var(--holo-primary);
+  padding: 7px 10px;
+  border-radius: 9px;
+  background: color-mix(in srgb, var(--holo-primary) 8%, rgba(255, 255, 255, 0.03));
+  border: 1px solid color-mix(in srgb, var(--holo-primary) 26%, rgba(255, 255, 255, 0.06));
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .scanner-frame {
@@ -1859,7 +1828,6 @@ a:focus-visible {
   .base-drawer,
   .hand-pip-card,
   .ar-gate-card,
-  .ar-info-banner,
   .scan-caption,
   .viewer-toast,
   .sel-bar,

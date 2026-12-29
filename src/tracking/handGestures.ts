@@ -20,6 +20,15 @@ export interface HandCursorState {
   y: number;
   pinching: boolean;
   pinchStrength: number;
+  /** Estimated metric depth from camera to palm center (meters), when projection info is provided. */
+  depthM?: number;
+}
+
+export interface HandProjectionInfo {
+  /** Column-major WebXR / Three.js projection matrix elements (reads [0] and [5]). */
+  projMatrixElements: ArrayLike<number> | null;
+  viewportW: number;
+  viewportH: number;
 }
 
 export interface HandFrameState {
@@ -27,6 +36,10 @@ export interface HandFrameState {
   handedness: string[];
   cursor: HandCursorState | null;
   events: HandGestureEvent[];
+  /** True while a hand has armed middle-to-thumb contact or is inside the post-contact snap window. */
+  snapArmed?: boolean;
+  /** Visual snap readiness/charge normalized in [0, 1]. */
+  snapCharge?: number;
 }
 
 export interface HandGestureDetectorOptions {
@@ -159,6 +172,58 @@ function isValidHand(hand: HandPoint[] | undefined): hand is HandPoint[] {
   return true;
 }
 
+const DEFAULT_HAND_DEPTH_M = 0.55;
+const ADULT_PALM_CHORD_M = 0.088;
+const FALLBACK_VFOV_RAD = (58 * Math.PI) / 180;
+
+/**
+ * Estimates metric distance (meters) from camera to palm center using real adult palm chord
+ * (`wrist 0 -> middle MCP 9` ≈ 0.088 m) and WebXR projection matrix focal scales (`[0]`/`[5]`),
+ * falling back to a 58° vertical FOV when projection info is unavailable.
+ */
+export function estimateHandDepthM(
+  hand: HandPoint[],
+  projMatrixElements: ArrayLike<number> | null,
+  viewportW: number,
+  viewportH: number,
+): number {
+  if (!hand || hand.length <= LM_MIDDLE_MCP) return DEFAULT_HAND_DEPTH_M;
+  const wrist = hand[LM_WRIST];
+  const mcp = hand[LM_MIDDLE_MCP];
+  if (!wrist || !mcp) return DEFAULT_HAND_DEPTH_M;
+
+  const dx = mcp.x - wrist.x;
+  const dy = mcp.y - wrist.y;
+  if (!Number.isFinite(dx) || !Number.isFinite(dy)) return DEFAULT_HAND_DEPTH_M;
+
+  let rawDepth: number;
+  const hasProj =
+    projMatrixElements !== null &&
+    projMatrixElements.length >= 6 &&
+    Number.isFinite(projMatrixElements[0]) &&
+    Number.isFinite(projMatrixElements[5]) &&
+    Math.abs(projMatrixElements[0]) > 0.1 &&
+    Math.abs(projMatrixElements[5]) > 0.1;
+
+  if (hasProj) {
+    const nx = (dx * 2) / Math.abs(projMatrixElements[0]);
+    const ny = (dy * 2) / Math.abs(projMatrixElements[5]);
+    const tanSpan = Math.hypot(nx, ny);
+    if (tanSpan < 1e-4) return DEFAULT_HAND_DEPTH_M;
+    rawDepth = ADULT_PALM_CHORD_M / tanSpan;
+  } else {
+    const w = Math.max(1, viewportW);
+    const h = Math.max(1, viewportH);
+    const chordPx = Math.hypot(dx * w, dy * h);
+    if (chordPx < 1e-3) return DEFAULT_HAND_DEPTH_M;
+    const fPx = (0.5 * h) / Math.tan(FALLBACK_VFOV_RAD * 0.5);
+    rawDepth = (ADULT_PALM_CHORD_M * fPx) / chordPx;
+  }
+
+  if (!Number.isFinite(rawDepth)) return DEFAULT_HAND_DEPTH_M;
+  return clamp(rawDepth, 0.16, 1.4);
+}
+
 /** Returns MediaPipe's standard 21-landmark hand wireframe bone index pairs. */
 export function getHandConnections(): ReadonlyArray<readonly [number, number]> {
   return HAND_CONNECTIONS;
@@ -195,13 +260,14 @@ export class HandGestureDetector {
     this.pinchEnter = opts.pinchEnter ?? 0.36;
     this.pinchExit = opts.pinchExit ?? 0.48;
     this.pinchOpenRef = opts.pinchOpenRef ?? 0.95;
-    this.snapContactDist = opts.snapContactDist ?? 0.42;
-    this.snapWindowMs = opts.snapWindowMs ?? 260;
-    this.snapCooldownMs = opts.snapCooldownMs ?? 750;
-    this.snapMinSepDelta = opts.snapMinSepDelta ?? 0.30;
-    this.snapVelocityThreshold = opts.snapVelocityThreshold ?? 3.2;
-    this.snapMinInwardDrop = opts.snapMinInwardDrop ?? 0.22;
-    this.snapMinWristDrop = opts.snapMinWristDrop ?? 0.12;
+    // Tuned for 12-18 Hz mobile rear WebXR AR camera frames (dt ~55-90ms).
+    this.snapContactDist = opts.snapContactDist ?? 0.48;
+    this.snapWindowMs = opts.snapWindowMs ?? 380;
+    this.snapCooldownMs = opts.snapCooldownMs ?? 650;
+    this.snapMinSepDelta = opts.snapMinSepDelta ?? 0.22;
+    this.snapVelocityThreshold = opts.snapVelocityThreshold ?? 2.0;
+    this.snapMinInwardDrop = opts.snapMinInwardDrop ?? 0.14;
+    this.snapMinWristDrop = opts.snapMinWristDrop ?? 0.08;
     this.minPalmScale = opts.minPalmScale ?? 0.02;
 
     const minCutoff = opts.cursorMinCutoff ?? 2.1;
@@ -223,11 +289,18 @@ export class HandGestureDetector {
 
   /**
    * Process one frame of hand landmarks at timestamp `tsMs` (milliseconds).
-   * Returns normalized frame state and discrete gesture events emitted on this frame.
+   * Optionally supply projection metadata to populate `cursor.depthM`.
    */
-  update(landmarks: HandPoint[][], handedness: string[], tsMs: number): HandFrameState {
+  update(
+    landmarks: HandPoint[][],
+    handedness: string[],
+    tsMs: number,
+    projInfo?: HandProjectionInfo,
+  ): HandFrameState {
     const events: HandGestureEvent[] = [];
     const safeTsMs = Number.isFinite(tsMs) ? tsMs : 0;
+    let snapArmed = false;
+    let snapCharge = 0;
 
     // Collect valid hands and build stable tracking keys (avoid cross-talk when MediaPipe swaps order).
     const validIndices: number[] = [];
@@ -250,6 +323,7 @@ export class HandGestureDetector {
     const processed: Array<{
       key: string;
       handedness: string;
+      hand: HandPoint[];
       state: PerHandState;
       pinchEntered: boolean;
       pinchExited: boolean;
@@ -320,6 +394,9 @@ export class HandGestureDetector {
         st.snapContact = { tsMs: safeTsMs, m2t, m2w, m2cmc, m2r, m2axis };
         st.snapPrevM2t = m2t;
         st.snapPrevTsMs = safeTsMs;
+        snapArmed = true;
+        const charge = clamp((this.snapContactDist - m2t) / Math.max(0.05, this.snapContactDist - 0.12), 0.35, 1);
+        if (charge > snapCharge) snapCharge = charge;
       } else if (st.snapArmed && st.snapContact) {
         const elapsedMs = safeTsMs - st.snapContact.tsMs;
         if (elapsedMs > this.snapWindowMs) {
@@ -366,11 +443,17 @@ export class HandGestureDetector {
           } else {
             st.snapPrevM2t = m2t;
             st.snapPrevTsMs = safeTsMs;
+            snapArmed = true;
+            const decay = clamp(1 - elapsedMs / this.snapWindowMs, 0.15, 0.9);
+            if (decay > snapCharge) snapCharge = decay;
           }
+        } else {
+          snapArmed = true;
+          if (0.5 > snapCharge) snapCharge = 0.5;
         }
       }
 
-      processed.push({ key, handedness: label, state: st, pinchEntered, pinchExited });
+      processed.push({ key, handedness: label, hand, state: st, pinchEntered, pinchExited });
     }
 
     // 3) Choose primary cursor hand (prefer active pinch, then previous primary, then Right, then first).
@@ -401,6 +484,14 @@ export class HandGestureDetector {
         pinching: primary.state.pinching,
         pinchStrength: primary.state.pinchStrength,
       };
+      if (projInfo) {
+        cursor.depthM = estimateHandDepthM(
+          primary.hand,
+          projInfo.projMatrixElements,
+          projInfo.viewportW,
+          projInfo.viewportH,
+        );
+      }
 
       if (primary.pinchEntered) {
         events.push({ type: 'pinch-start', x: fx, y: fy });
@@ -441,6 +532,8 @@ export class HandGestureDetector {
       handedness,
       cursor,
       events,
+      snapArmed,
+      snapCharge,
     };
   }
 
@@ -466,6 +559,7 @@ export class HandGestureDetector {
     hands: Array<{
       key: string;
       handedness: string;
+      hand: HandPoint[];
       state: PerHandState;
       pinchEntered: boolean;
       pinchExited: boolean;
