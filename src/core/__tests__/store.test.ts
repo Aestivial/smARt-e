@@ -53,9 +53,15 @@ describe('HoloStore & sync reducer', () => {
 
   it('supports powered toggle, layoutMode, deckIndex wrap, and legacy state migration', () => {
     const store = new HoloStore(createDefaultState(), false);
-    expect(store.getState().styleId).toBe('bpad-glass');
+    expect(store.getState().styleId).toBe('sao');
+    expect(store.getState().yuiEnabled).toBe(true);
     expect(store.getState().powered).toBe(true);
     expect(store.getState().layoutMode).toBe('table');
+
+    store.setYuiEnabled(false);
+    expect(store.getState().yuiEnabled).toBe(false);
+    store.toggleYui();
+    expect(store.getState().yuiEnabled).toBe(true);
 
     store.setPowered(false);
     expect(store.getState().powered).toBe(false);
@@ -99,6 +105,15 @@ describe('HoloStore & sync reducer', () => {
       type: 'SET_STYLE',
       styleId: 'cyberpunk',
     });
+    expect(sanitizeSyncMessage({ type: 'SET_STYLE', styleId: 'sao' })).toEqual({
+      type: 'SET_STYLE',
+      styleId: 'sao',
+    });
+    expect(sanitizeSyncMessage({ type: 'SET_YUI_ENABLED', enabled: 'yes' })).toBeNull();
+    expect(sanitizeSyncMessage({ type: 'SET_YUI_ENABLED', enabled: false })).toEqual({
+      type: 'SET_YUI_ENABLED',
+      enabled: false,
+    });
   });
 
   it('supports orbMode state, toggleOrbMode, SET_ORB_MODE sync, cyberpunk preset, and legacy migration', () => {
@@ -127,6 +142,10 @@ describe('HoloStore & sync reducer', () => {
 
     const persistedTrue = sanitizeSceneState({ styleId: 'jarvis', orbMode: true, widgets: [] });
     expect(persistedTrue!.orbMode).toBe(true);
+    expect(persistedTrue!.yuiEnabled).toBe(false);
+
+    const migratedSao = sanitizeSceneState({ styleId: 'sao', widgets: [] });
+    expect(migratedSao!.yuiEnabled).toBe(true);
 
     store.resetLayout();
     expect(store.getState().orbMode).toBe(false);

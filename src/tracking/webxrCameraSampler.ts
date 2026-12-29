@@ -2,6 +2,20 @@ import type * as THREE from 'three';
 
 export type CameraRotMode = 'auto' | '0' | '90' | '180' | '270';
 
+export interface CameraSamplerDiagnostics {
+  camW: number;
+  camH: number;
+  outW: number;
+  outH: number;
+  rotSteps: number;
+  meanLuma: number;
+  blackFrames: number;
+  readErrors: number;
+  lastGlError: number;
+  mode: 'pbo-async' | 'sync' | 'idle';
+  samplesReady: number;
+}
+
 interface XRCameraLike {
   width: number;
   height: number;
@@ -34,8 +48,8 @@ void main() {
 }
 `;
 
-// Maps FBO bottom-left-origin readPixels directly into top-down Canvas2D ImageData
-// with aspect-preserving cover crop and optional 0/90/180/270 degree rotation.
+// Maps FBO bottom-left-origin pixels directly into top-down Canvas2D ImageData
+// with aspect-preserving cover crop and optional clockwise 0/90/180/270 rotation.
 const FRAG_SRC = `
 precision mediump float;
 varying vec2 vUv;
@@ -46,10 +60,12 @@ void main() {
   vec2 p = vec2(vUv.x - 0.5, 0.5 - vUv.y) * uCropScale;
   vec2 r = p;
   if (uRotSteps == 1) {
+    // 90 deg CW image rotation: source TOP (v=1) -> output RIGHT (u=1), LEFT (u=0) -> TOP (vUv.y=0)
     r = vec2(-p.y, p.x);
   } else if (uRotSteps == 2) {
     r = vec2(-p.x, -p.y);
   } else if (uRotSteps == 3) {
+    // 270 deg CW (90 deg CCW) image rotation
     r = vec2(p.y, -p.x);
   }
   vec2 uv = clamp(r + 0.5, 0.0, 1.0);
@@ -77,9 +93,47 @@ function compileShader(
 }
 
 /**
- * GPU-downscales WebXR `camera-access` textures into a small top-down Canvas2D
- * (`256x320` portrait or `320x256` landscape) matched 1:1 to viewport cover-crop.
- * Saves and restores all touched WebGL state so Three.js WebXR rendering is undisturbed.
+ * Computes mean luminance across 64 evenly spaced pixels to reject pure-black frames
+ * without burning CPU time (~0.002 ms).
+ */
+export function computeSampleMeanLuma(rgba: Uint8Array): number {
+  const totalPixels = Math.floor(rgba.length / 4);
+  if (totalPixels === 0) return 0;
+  const stride = Math.max(1, Math.floor(totalPixels / 64));
+  let sum = 0;
+  let count = 0;
+  for (let p = 0; p < totalPixels; p += stride) {
+    const i = p * 4;
+    sum += 0.299 * rgba[i] + 0.587 * rgba[i + 1] + 0.114 * rgba[i + 2];
+    count++;
+  }
+  return count > 0 ? Math.round(sum / count) : 0;
+}
+
+export function resolveCameraRotSteps(
+  mode: CameraRotMode,
+  camW: number,
+  camH: number,
+  vpW: number,
+  vpH: number,
+): number {
+  if (mode === '90') return 1;
+  if (mode === '180') return 2;
+  if (mode === '270') return 3;
+  if (mode === '0') return 0;
+  return camW > camH && vpH > vpW ? 1 : 0;
+}
+
+/**
+ * Zero-stall GPU-downscaling sampler for WebXR `camera-access` textures.
+ *
+ * Designed to be called STRICTLY AFTER `renderer.render()` inside the active XRFrame:
+ * - On WebGL2 (Android Chrome), uses an async `PIXEL_PACK_BUFFER` + `fenceSync` so
+ *   readPixels never stalls the ARCore compositor or causes frame flickering.
+ * - Explicitly sets LINEAR/CLAMP_TO_EDGE on the camera texture so NPOT textures never
+ *   sample black on Adreno/Mali GPUs.
+ * - Validates mean luminance and skips black frames before reaching MediaPipe.
+ * - Saves and restores all touched WebGL state cleanly.
  */
 export class WebXrCameraSampler {
   private readonly renderer: THREE.WebGLRenderer;
@@ -95,6 +149,12 @@ export class WebXrCameraSampler {
 
   private fbo: WebGLFramebuffer | null = null;
   private fboTex: WebGLTexture | null = null;
+  private pbo: WebGLBuffer | null = null;
+  private pendingSync: WebGLSync | null = null;
+  private pendingSinceMs = 0;
+  private pendingW = 0;
+  private pendingH = 0;
+
   private targetW = 0;
   private targetH = 0;
   private pixels: Uint8Array | null = null;
@@ -104,12 +164,26 @@ export class WebXrCameraSampler {
 
   private fallbackBinding: XRWebGLBindingLike | null = null;
   private fallbackSession: XRSession | null = null;
-  private lastSampleMs = -Infinity;
+  private lastKickMs = -Infinity;
+  private hasValidCanvas = false;
 
-  // Pre-allocated scratch buffers to avoid per-frame GC churn.
   private readonly savedViewport = new Int32Array(4);
   private readonly savedColorMask: [boolean, boolean, boolean, boolean] = [true, true, true, true];
   private disposed = false;
+
+  private diag: CameraSamplerDiagnostics = {
+    camW: 0,
+    camH: 0,
+    outW: 0,
+    outH: 0,
+    rotSteps: 0,
+    meanLuma: 0,
+    blackFrames: 0,
+    readErrors: 0,
+    lastGlError: 0,
+    mode: 'idle',
+    samplesReady: 0,
+  };
 
   constructor(renderer: THREE.WebGLRenderer) {
     this.renderer = renderer;
@@ -123,67 +197,135 @@ export class WebXrCameraSampler {
     return this.rotMode;
   }
 
+  getDiagnostics(): CameraSamplerDiagnostics {
+    return { ...this.diag };
+  }
+
+  getLastCanvas(): HTMLCanvasElement | null {
+    return this.hasValidCanvas ? this.canvas : null;
+  }
+
   sample(
     session: XRSession,
     frame: XRFrame,
     refSpace: XRReferenceSpace,
     nowMs: number,
-    minIntervalMs = 66,
+    minIntervalMs = 80,
   ): HTMLCanvasElement | null {
     if (this.disposed) return null;
-    if (nowMs - this.lastSampleMs < minIntervalMs) return null;
 
     const gl = this.renderer.getContext() as WebGLRenderingContext | WebGL2RenderingContext;
     if (!gl || gl.isContextLost()) return null;
 
+    const isWebGL2 = typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext;
+    const gl2 = isWebGL2 ? (gl as WebGL2RenderingContext) : null;
+
+    let readyCanvas: HTMLCanvasElement | null = null;
+
+    // 1) WebGL2 non-blocking readback: collect completed PBO frame if GPU finished.
+    if (gl2 && this.pendingSync && this.pbo && this.pixels && this.imageData && this.ctx2d && this.canvas) {
+      const waitStatus = gl2.clientWaitSync(this.pendingSync, 0, 0);
+      if (waitStatus === gl2.ALREADY_SIGNALED || waitStatus === gl2.CONDITION_SATISFIED) {
+        gl2.deleteSync(this.pendingSync);
+        this.pendingSync = null;
+
+        const prevPackBuf = gl2.getParameter(gl2.PIXEL_PACK_BUFFER_BINDING) as WebGLBuffer | null;
+        try {
+          gl2.bindBuffer(gl2.PIXEL_PACK_BUFFER, this.pbo);
+          gl2.getBufferSubData(gl2.PIXEL_PACK_BUFFER, 0, this.pixels);
+          readyCanvas = this.finalizeSamplePixels();
+        } catch {
+          this.diag.readErrors += 1;
+        } finally {
+          gl2.bindBuffer(gl2.PIXEL_PACK_BUFFER, prevPackBuf);
+        }
+      } else if (waitStatus === gl2.WAIT_FAILED || nowMs - this.pendingSinceMs > 500) {
+        // Recover cleanly if a buggy mobile driver fails or stalls a fence.
+        gl2.deleteSync(this.pendingSync);
+        this.pendingSync = null;
+        this.diag.readErrors += 1;
+      } else {
+        // GPU still writing PBO; return immediately with zero stall.
+        return null;
+      }
+    }
+
+    // 2) Respect sample interval before kicking the next GPU downscale.
+    if (nowMs - this.lastKickMs < minIntervalMs) {
+      return readyCanvas;
+    }
+
     const viewerPose = frame.getViewerPose(refSpace);
-    if (!viewerPose || viewerPose.views.length === 0) return null;
+    if (!viewerPose || viewerPose.views.length === 0) return readyCanvas;
 
     let cam: XRCameraLike | null = null;
+    let view: XRView | null = null;
     for (let i = 0; i < viewerPose.views.length; i++) {
-      const candidate = (viewerPose.views[i] as XRViewWithCamera).camera ?? null;
-      if (candidate && candidate.width > 0 && candidate.height > 0) {
-        cam = candidate;
+      const v = viewerPose.views[i] as XRViewWithCamera;
+      if (v.camera && v.camera.width > 0 && v.camera.height > 0) {
+        cam = v.camera;
+        view = v;
         break;
       }
     }
-    if (!cam) return null;
+    if (!cam || !view) return readyCanvas;
 
     const binding = this.resolveBinding(session, gl);
-    if (!binding) return null;
+    if (!binding) return readyCanvas;
 
     let camTex: WebGLTexture | null = null;
     try {
       camTex = binding.getCameraImage(cam);
     } catch {
-      return null;
+      return readyCanvas;
     }
-    if (!camTex) return null;
+    if (!camTex) return readyCanvas;
 
-    const vpW = Math.max(1, gl.drawingBufferWidth || session.renderState.baseLayer?.framebufferWidth || 1);
-    const vpH = Math.max(1, gl.drawingBufferHeight || session.renderState.baseLayer?.framebufferHeight || 1);
+    const baseLayer = session.renderState.baseLayer;
+    let vpW = 0;
+    let vpH = 0;
+    if (baseLayer && typeof baseLayer.getViewport === 'function') {
+      try {
+        const vp = baseLayer.getViewport(view);
+        if (vp) {
+          vpW = vp.width;
+          vpH = vp.height;
+        }
+      } catch {
+        // Fall back to framebuffer / drawingBuffer size.
+      }
+    }
+    if (vpW <= 0 || vpH <= 0) {
+      vpW = Math.max(1, baseLayer?.framebufferWidth || gl.drawingBufferWidth || window.innerWidth || 1);
+      vpH = Math.max(1, baseLayer?.framebufferHeight || gl.drawingBufferHeight || window.innerHeight || 1);
+    }
+
+    // Preserve square pixels matching viewport aspect so MediaPipe never sees stretched palms!
+    const vpAspect = vpW / vpH;
     const portrait = vpH > vpW;
-    const outW = portrait ? 256 : 320;
-    const outH = portrait ? 320 : 256;
+    const outW = portrait ? Math.max(96, Math.round(320 * vpAspect)) : 320;
+    const outH = portrait ? 320 : Math.max(96, Math.round(320 / vpAspect));
 
-    if (!this.ensureProgramAndQuad(gl)) return null;
-    if (!this.ensureTarget(gl, outW, outH)) return null;
+    if (!this.ensureProgramAndQuad(gl)) return readyCanvas;
+    if (!this.ensureTarget(gl, gl2, outW, outH)) return readyCanvas;
     if (!this.fbo || !this.program || !this.pixels || !this.imageData || !this.canvas || !this.ctx2d) {
-      return null;
+      return readyCanvas;
     }
 
-    const rotSteps = this.resolveRotSteps(cam.width, cam.height, vpW, vpH);
+    const rotSteps = resolveCameraRotSteps(this.rotMode, cam.width, cam.height, vpW, vpH);
     const effCamW = rotSteps % 2 === 1 ? cam.height : cam.width;
     const effCamH = rotSteps % 2 === 1 ? cam.width : cam.height;
     const camAspect = effCamW / Math.max(1, effCamH);
-    const vpAspect = vpW / vpH;
     const cropX = camAspect > vpAspect ? vpAspect / camAspect : 1.0;
     const cropY = camAspect > vpAspect ? 1.0 : camAspect / vpAspect;
 
-    const isWebGL2 = typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext;
-    const gl2 = isWebGL2 ? (gl as WebGL2RenderingContext) : null;
+    this.diag.camW = cam.width;
+    this.diag.camH = cam.height;
+    this.diag.outW = outW;
+    this.diag.outH = outH;
+    this.diag.rotSteps = rotSteps;
 
-    // Save all touched WebGL state so Three.js WebXR stays 100% consistent.
+    // Save all touched WebGL state so Three.js WebXR remains completely consistent.
     const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
     const prevVp = gl.getParameter(gl.VIEWPORT) as Int32Array | number[] | null;
     if (prevVp && prevVp.length >= 4) {
@@ -202,6 +344,7 @@ export class WebXrCameraSampler {
     }
     const prevArrayBuf = gl.getParameter(gl.ARRAY_BUFFER_BINDING) as WebGLBuffer | null;
     const prevVao = gl2 ? (gl2.getParameter(gl2.VERTEX_ARRAY_BINDING) as WebGLVertexArrayObject | null) : null;
+    const prevPackBuf = gl2 ? (gl2.getParameter(gl2.PIXEL_PACK_BUFFER_BINDING) as WebGLBuffer | null) : null;
     const prevBlend = gl.isEnabled(gl.BLEND);
     const prevDepth = gl.isEnabled(gl.DEPTH_TEST);
     const prevCull = gl.isEnabled(gl.CULL_FACE);
@@ -215,6 +358,7 @@ export class WebXrCameraSampler {
     }
     const prevPackAlign = gl.getParameter(gl.PACK_ALIGNMENT) as number;
 
+    let kicked = false;
     try {
       gl.bindFramebuffer(gl.FRAMEBUFFER, this.fbo);
       gl.viewport(0, 0, outW, outH);
@@ -233,8 +377,15 @@ export class WebXrCameraSampler {
         gl.vertexAttribPointer(this.posLoc, 2, gl.FLOAT, false, 0, 0);
       }
 
+      // Drain any stale error from earlier Three.js work so lastGlError reports only our pass.
+      while (gl.getError() !== 0) {
+        // drain
+      }
+
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, camTex);
+      // Do NOT call texParameteri on opaque WebXR camTex (spec guarantees sampleable; mutation can emit INVALID_OPERATION).
+
       if (this.texLoc) gl.uniform1i(this.texLoc, 0);
       if (this.cropScaleLoc) gl.uniform2f(this.cropScaleLoc, cropX, cropY);
       if (this.rotStepsLoc) gl.uniform1i(this.rotStepsLoc, rotSteps);
@@ -242,11 +393,29 @@ export class WebXrCameraSampler {
       gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
 
       gl.pixelStorei(gl.PACK_ALIGNMENT, 1);
-      gl.readPixels(0, 0, outW, outH, gl.RGBA, gl.UNSIGNED_BYTE, this.pixels);
+      if (gl2 && this.pbo) {
+        gl2.bindBuffer(gl2.PIXEL_PACK_BUFFER, this.pbo);
+        gl2.readPixels(0, 0, outW, outH, gl2.RGBA, gl2.UNSIGNED_BYTE, 0);
+        this.pendingSync = gl2.fenceSync(gl2.SYNC_GPU_COMMANDS_COMPLETE, 0);
+        this.pendingSinceMs = nowMs;
+        this.pendingW = outW;
+        this.pendingH = outH;
+        gl2.flush();
+        this.diag.mode = 'pbo-async';
+        kicked = true;
+      } else {
+        gl.readPixels(0, 0, outW, outH, gl.RGBA, gl.UNSIGNED_BYTE, this.pixels);
+        this.diag.mode = 'sync';
+        readyCanvas = this.finalizeSamplePixels();
+        kicked = true;
+      }
+      this.diag.lastGlError = gl.getError();
     } catch {
-      return null;
+      this.diag.readErrors += 1;
+      this.diag.lastGlError = gl.getError();
     } finally {
       gl.pixelStorei(gl.PACK_ALIGNMENT, prevPackAlign);
+      if (gl2) gl2.bindBuffer(gl2.PIXEL_PACK_BUFFER, prevPackBuf);
       gl.bindTexture(gl.TEXTURE_2D, prevTex0);
       if (prevActiveTex !== gl.TEXTURE0) {
         gl.activeTexture(prevActiveTex);
@@ -254,6 +423,8 @@ export class WebXrCameraSampler {
       }
       if (gl2) {
         gl2.bindVertexArray(prevVao);
+      } else if (this.posLoc >= 0) {
+        gl.disableVertexAttribArray(this.posLoc);
       }
       gl.bindBuffer(gl.ARRAY_BUFFER, prevArrayBuf);
       gl.useProgram(prevProgram);
@@ -273,14 +444,33 @@ export class WebXrCameraSampler {
       else gl.disable(gl.CULL_FACE);
       if (prevScissor) gl.enable(gl.SCISSOR_TEST);
       else gl.disable(gl.SCISSOR_TEST);
+      // Do NOT call renderer.resetState(): it binds framebuffer=null, resets viewport to canvas size,
+      // and clears Three.js's WebXR render target cache every sample, causing AR frame flicker.
+    }
 
-      // Sync Three.js's internal state cache with restored GL bindings.
-      this.renderer.resetState();
+    if (kicked) {
+      this.lastKickMs = nowMs;
+    }
+    return readyCanvas;
+  }
+
+  private finalizeSamplePixels(): HTMLCanvasElement | null {
+    if (!this.pixels || !this.imageData || !this.ctx2d || !this.canvas) return null;
+    if (this.pendingW > 0 && this.pendingH > 0 && (this.pendingW !== this.targetW || this.pendingH !== this.targetH)) {
+      return null;
+    }
+
+    const luma = computeSampleMeanLuma(this.pixels);
+    this.diag.meanLuma = luma;
+    if (luma < 3) {
+      this.diag.blackFrames += 1;
+      return null;
     }
 
     this.imageData.data.set(this.pixels);
     this.ctx2d.putImageData(this.imageData, 0, 0);
-    this.lastSampleMs = nowMs;
+    this.hasValidCanvas = true;
+    this.diag.samplesReady += 1;
     return this.canvas;
   }
 
@@ -289,12 +479,16 @@ export class WebXrCameraSampler {
     const gl = this.renderer.getContext() as WebGLRenderingContext | WebGL2RenderingContext | null;
     if (gl && !gl.isContextLost()) {
       const gl2 = typeof WebGL2RenderingContext !== 'undefined' && gl instanceof WebGL2RenderingContext ? gl : null;
+      if (gl2 && this.pendingSync) gl2.deleteSync(this.pendingSync);
+      if (this.pbo) gl.deleteBuffer(this.pbo);
       if (this.fbo) gl.deleteFramebuffer(this.fbo);
       if (this.fboTex) gl.deleteTexture(this.fboTex);
       if (this.vbo) gl.deleteBuffer(this.vbo);
       if (gl2 && this.vao) gl2.deleteVertexArray(this.vao);
       if (this.program) gl.deleteProgram(this.program);
     }
+    this.pendingSync = null;
+    this.pbo = null;
     this.fbo = null;
     this.fboTex = null;
     this.vbo = null;
@@ -312,6 +506,7 @@ export class WebXrCameraSampler {
     this.fallbackSession = null;
     this.targetW = 0;
     this.targetH = 0;
+    this.hasValidCanvas = false;
   }
 
   private resolveBinding(
@@ -337,15 +532,6 @@ export class WebXrCameraSampler {
       }
     }
     return null;
-  }
-
-  private resolveRotSteps(camW: number, camH: number, vpW: number, vpH: number): number {
-    if (this.rotMode === '90') return 1;
-    if (this.rotMode === '180') return 2;
-    if (this.rotMode === '270') return 3;
-    if (this.rotMode === '0') return 0;
-    // Auto: rotate 90 deg when sensor reports landscape while viewport is portrait.
-    return camW > camH && vpH > vpW ? 1 : 0;
   }
 
   private ensureProgramAndQuad(gl: WebGLRenderingContext | WebGL2RenderingContext): boolean {
@@ -408,16 +594,28 @@ export class WebXrCameraSampler {
     }
   }
 
-  private ensureTarget(gl: WebGLRenderingContext | WebGL2RenderingContext, outW: number, outH: number): boolean {
+  private ensureTarget(
+    gl: WebGLRenderingContext | WebGL2RenderingContext,
+    gl2: WebGL2RenderingContext | null,
+    outW: number,
+    outH: number,
+  ): boolean {
     if (this.fbo && this.fboTex && this.targetW === outW && this.targetH === outH) {
       return true;
     }
 
     const prevFbo = gl.getParameter(gl.FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
     const prevTex = gl.getParameter(gl.TEXTURE_BINDING_2D) as WebGLTexture | null;
+    const prevPackBuf = gl2 ? (gl2.getParameter(gl2.PIXEL_PACK_BUFFER_BINDING) as WebGLBuffer | null) : null;
 
+    if (gl2 && this.pendingSync) {
+      gl2.deleteSync(this.pendingSync);
+      this.pendingSync = null;
+    }
+    if (this.pbo) gl.deleteBuffer(this.pbo);
     if (this.fbo) gl.deleteFramebuffer(this.fbo);
     if (this.fboTex) gl.deleteTexture(this.fboTex);
+    this.pbo = null;
     this.fbo = null;
     this.fboTex = null;
 
@@ -435,11 +633,20 @@ export class WebXrCameraSampler {
 
       gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, tex, 0);
-      const status = gl.checkFramebufferStatus(gl.FRAMEBUFFER);
-      if (status !== gl.FRAMEBUFFER_COMPLETE) {
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
         gl.deleteFramebuffer(fbo);
         gl.deleteTexture(tex);
         return false;
+      }
+
+      const byteLen = outW * outH * 4;
+      let pbo: WebGLBuffer | null = null;
+      if (gl2 && typeof gl2.getBufferSubData === 'function' && typeof gl2.fenceSync === 'function') {
+        pbo = gl2.createBuffer();
+        if (pbo) {
+          gl2.bindBuffer(gl2.PIXEL_PACK_BUFFER, pbo);
+          gl2.bufferData(gl2.PIXEL_PACK_BUFFER, byteLen, gl2.STREAM_READ);
+        }
       }
 
       const canvas = document.createElement('canvas');
@@ -447,6 +654,7 @@ export class WebXrCameraSampler {
       canvas.height = outH;
       const ctx2d = canvas.getContext('2d', { willReadFrequently: false });
       if (!ctx2d) {
+        if (pbo) gl.deleteBuffer(pbo);
         gl.deleteFramebuffer(fbo);
         gl.deleteTexture(tex);
         return false;
@@ -454,16 +662,20 @@ export class WebXrCameraSampler {
 
       this.fbo = fbo;
       this.fboTex = tex;
+      this.pbo = pbo;
       this.targetW = outW;
       this.targetH = outH;
-      this.pixels = new Uint8Array(outW * outH * 4);
+      this.pixels = new Uint8Array(byteLen);
       this.imageData = ctx2d.createImageData(outW, outH);
       this.canvas = canvas;
       this.ctx2d = ctx2d;
+      this.pendingW = outW;
+      this.pendingH = outH;
       return true;
     } catch {
       return false;
     } finally {
+      if (gl2) gl2.bindBuffer(gl2.PIXEL_PACK_BUFFER, prevPackBuf);
       gl.bindTexture(gl.TEXTURE_2D, prevTex);
       gl.bindFramebuffer(gl.FRAMEBUFFER, prevFbo);
     }

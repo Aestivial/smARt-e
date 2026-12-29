@@ -181,6 +181,8 @@ export interface ControlCenterOptions {
   state: SceneState;
   fps?: number;
   syncStatus: string;
+  yuiModelName?: string;
+  hasCustomYui?: boolean;
   handsSupported?: boolean;
   handsActive?: boolean;
   handsStatusText?: string;
@@ -226,6 +228,24 @@ export function renderControlCenter(opts: ControlCenterOptions): string {
           <span class="mono" data-readout="table-scale">${st.tableScale.toFixed(2)}×</span>
         </div>
         <input class="hud-range" id="input-table-scale" type="range" min="0.55" max="1.8" step="0.05" value="${st.tableScale}" aria-label="Table scale" />
+      </div>
+
+      <div class="toggle-row">
+        <div class="toggle-meta">
+          <span class="toggle-name">Yui Companion</span>
+          <span class="toggle-desc">${escapeHtml(opts.yuiModelName || 'Placeholder Pixie')}</span>
+        </div>
+        <button class="switch-btn" id="btn-toggle-yui" role="switch" aria-checked="${st.yuiEnabled}" aria-label="Toggle Yui companion"></button>
+      </div>
+
+      <div class="control-group">
+        <div class="control-label"><span>Yui Character (.vrm / .glb)</span></div>
+        <button class="hud-btn small primary" id="btn-yui-load-mixamo">Load Yui VRM + Mixamo</button>
+        <div class="${opts.hasCustomYui ? 'btn-grid-2' : ''}" style="${opts.hasCustomYui ? '' : 'display:grid'}">
+          <button class="hud-btn small" id="btn-yui-upload">Upload .vrm / .glb</button>
+          ${opts.hasCustomYui ? '<button class="hud-btn small" id="btn-yui-reset">Reset</button>' : ''}
+        </div>
+        <input id="input-yui-file" type="file" accept=".vrm,.glb" hidden />
       </div>
 
       <div class="toggle-row">
@@ -284,7 +304,7 @@ export function renderControlCenter(opts: ControlCenterOptions): string {
       ? `<div class="toggle-row">
           <div class="toggle-meta">
             <span class="toggle-name">Hand Tracking</span>
-            <span class="toggle-desc">${escapeHtml(opts.handsStatusText || '21-landmark pinch & snap')}</span>
+            <span class="toggle-desc">${escapeHtml(opts.handsStatusText || 'Palm · 2× tap · Pinch corner · Fist move')}</span>
           </div>
           <button class="switch-btn" id="btn-cc-hands" role="switch" aria-checked="${!!opts.handsActive}" aria-label="Toggle hand tracking"></button>
         </div>`
@@ -306,7 +326,14 @@ export function renderControlCenter(opts: ControlCenterOptions): string {
       : '';
 
     const diagHtml = opts.handDiagText
-      ? `<div class="diag-line" id="cc-hand-diag">${escapeHtml(opts.handDiagText)}</div>`
+      ? `<div class="diag-row">
+          <div class="diag-line" id="cc-hand-diag">${escapeHtml(opts.handDiagText)}</div>
+          ${
+            opts.arCamRotMode
+              ? '<canvas class="cam-preview-mini" id="cc-cam-preview" width="72" height="90" aria-label="Rear AR hand camera preview"></canvas>'
+              : ''
+          }
+        </div>`
       : '';
 
     const calibrationHtml = opts.showBaseCalibration
@@ -392,6 +419,9 @@ export interface ControlCenterCallbacks {
   onHome: () => void;
   onToggleHands?: () => void;
   onCamRotChange?: (mode: CameraRotMode) => void;
+  onUploadYui?: (file: File) => void;
+  onLoadMixamoYui?: () => void;
+  onResetYui?: () => void;
 }
 
 export function bindControlCenterEvents(
@@ -425,6 +455,30 @@ export function bindControlCenterEvents(
   container.querySelector('#btn-cc-hands')?.addEventListener('click', () => {
     soundFx.play('tick');
     cbs.onToggleHands?.();
+  });
+
+  container.querySelector('#btn-toggle-yui')?.addEventListener('click', () => {
+    soundFx.play('tick');
+    store.toggleYui();
+  });
+
+  const yuiFileInput = container.querySelector<HTMLInputElement>('#input-yui-file');
+  container.querySelector('#btn-yui-upload')?.addEventListener('click', () => {
+    soundFx.play('tick');
+    yuiFileInput?.click();
+  });
+  yuiFileInput?.addEventListener('change', () => {
+    const file = yuiFileInput.files?.[0];
+    if (file) cbs.onUploadYui?.(file);
+    yuiFileInput.value = '';
+  });
+  container.querySelector('#btn-yui-load-mixamo')?.addEventListener('click', () => {
+    soundFx.play('tick');
+    cbs.onLoadMixamoYui?.();
+  });
+  container.querySelector('#btn-yui-reset')?.addEventListener('click', () => {
+    soundFx.play('tick');
+    cbs.onResetYui?.();
   });
 
   container.querySelectorAll<HTMLButtonElement>('[data-cam-rot]').forEach((rotBtn) => {

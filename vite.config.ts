@@ -20,6 +20,9 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id) {
+          if (id.includes('node_modules/@pixiv/three-vrm')) return 'three-vrm';
+          if (id.includes('node_modules/three/examples/jsm/loaders/')) return undefined;
+          if (id.includes('node_modules/three/examples/jsm/utils/')) return undefined;
           if (id.includes('node_modules/three')) return 'three';
           if (id.includes('node_modules/peerjs')) return 'peerjs';
           if (id.includes('node_modules/qrcode')) return 'qrcode';

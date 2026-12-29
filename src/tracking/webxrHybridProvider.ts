@@ -3,7 +3,7 @@ import type { TrackingState } from '../core/types';
 import { computeWorldAnchorMatrix } from './poseMath';
 import type { TrackingFrame, TrackingProvider } from './trackerInterface';
 import { WebXrCameraSampler } from './webxrCameraSampler';
-import type { CameraRotMode } from './webxrCameraSampler';
+import type { CameraRotMode, CameraSamplerDiagnostics } from './webxrCameraSampler';
 
 export async function isWebXrArSupported(): Promise<boolean> {
   if (typeof navigator === 'undefined' || !('xr' in navigator) || !navigator.xr) return false;
@@ -176,11 +176,19 @@ export class WebXrHybridProvider implements TrackingProvider {
     this.cameraSampler.setRotationMode(mode);
   }
 
-  sampleCameraCanvas(nowMs: number, minIntervalMs = 66): HTMLCanvasElement | null {
+  sampleCameraCanvas(nowMs: number, minIntervalMs = 80): HTMLCanvasElement | null {
     if (!this.session || !this.latestFrame || !this.refSpace || !this.cameraAccessGranted) {
       return null;
     }
     return this.cameraSampler.sample(this.session, this.latestFrame, this.refSpace, nowMs, minIntervalMs);
+  }
+
+  getCameraDiagnostics(): CameraSamplerDiagnostics {
+    return this.cameraSampler.getDiagnostics();
+  }
+
+  getLastCameraCanvas(): HTMLCanvasElement | null {
+    return this.cameraSampler.getLastCanvas();
   }
 
   isReadyToLock(): boolean {

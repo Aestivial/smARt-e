@@ -7,7 +7,7 @@ export type TrackingState =
   | 'WORLD_EXPANDED'
   | 'INERTIAL_FALLBACK';
 
-export type StylePresetId = 'bpad-glass' | 'jarvis' | 'cyberpunk' | 'arc-blue' | 'crimson' | 'stealth';
+export type StylePresetId = 'sao' | 'bpad-glass' | 'jarvis' | 'cyberpunk' | 'arc-blue' | 'crimson' | 'stealth';
 
 export type LayoutMode = 'table' | 'deck';
 
@@ -83,6 +83,8 @@ export interface SceneState {
   deckIndex: number;
   /** Collapses all widgets radially into the central hovering singularity orb. */
   orbMode: boolean;
+  /** Displays Yui (placeholder pixie or custom VRoid Studio .vrm/.glb) orbiting the central orb. */
+  yuiEnabled: boolean;
   widgets: HologramWidget[];
   selectedWidgetId: string | null;
   emitterBrightnessHint: number;
@@ -100,6 +102,7 @@ export type SyncMessage =
   | { type: 'SET_LAYOUT_MODE'; mode: LayoutMode }
   | { type: 'SET_DECK_INDEX'; index: number }
   | { type: 'SET_ORB_MODE'; orbMode: boolean }
+  | { type: 'SET_YUI_ENABLED'; enabled: boolean }
   | { type: 'UPSERT_WIDGET'; widget: HologramWidget }
   | { type: 'REMOVE_WIDGET'; id: string }
   | { type: 'SELECT_WIDGET'; id: string | null }

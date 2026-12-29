@@ -14,7 +14,7 @@ const MAX_WIDGETS = 32;
 const MAX_TEXT_LEN = 280;
 const MAX_LABEL_LEN = 48;
 
-const VALID_STYLES = new Set<StylePresetId>(['bpad-glass', 'jarvis', 'cyberpunk', 'arc-blue', 'crimson', 'stealth']);
+const VALID_STYLES = new Set<StylePresetId>(['sao', 'bpad-glass', 'jarvis', 'cyberpunk', 'arc-blue', 'crimson', 'stealth']);
 const VALID_LAYOUTS = new Set<LayoutMode>(['table', 'deck']);
 const VALID_TYPES = new Set<WidgetType>([
   'arc-core',
@@ -109,7 +109,7 @@ export function createDefaultWidgets(): HologramWidget[] {
 
 export function createDefaultState(): SceneState {
   return {
-    styleId: 'bpad-glass',
+    styleId: 'sao',
     tableScale: 1.0,
     baseScreenWidthM: 0.068,
     baseScreenAspect: 2.1,
@@ -118,6 +118,7 @@ export function createDefaultState(): SceneState {
     layoutMode: 'table',
     deckIndex: 0,
     orbMode: false,
+    yuiEnabled: true,
     widgets: createDefaultWidgets(),
     selectedWidgetId: null,
     emitterBrightnessHint: 65,
@@ -283,7 +284,7 @@ export function sanitizeSceneState(raw: unknown): SceneState | null {
 
   const styleId = typeof s.styleId === 'string' && VALID_STYLES.has(s.styleId as StylePresetId)
     ? (s.styleId as StylePresetId)
-    : 'jarvis';
+    : 'sao';
 
   const selectedRaw = sanitizeId(s.selectedWidgetId);
   const selectedWidgetId = selectedRaw && widgets.some((w) => w.id === selectedRaw) ? selectedRaw : null;
@@ -301,6 +302,7 @@ export function sanitizeSceneState(raw: unknown): SceneState | null {
         : 'table',
     deckIndex: Math.floor(finiteClamp(s.deckIndex, 0, 0, MAX_WIDGETS - 1)),
     orbMode: typeof s.orbMode === 'boolean' ? s.orbMode : false,
+    yuiEnabled: typeof s.yuiEnabled === 'boolean' ? s.yuiEnabled : styleId === 'sao',
     widgets: widgets.length > 0 ? widgets : createDefaultWidgets(),
     selectedWidgetId,
     emitterBrightnessHint: finiteClamp(s.emitterBrightnessHint, 65, 20, 100),
@@ -351,6 +353,8 @@ export function sanitizeSyncMessage(raw: unknown): SyncMessage | null {
         : null;
     case 'SET_ORB_MODE':
       return typeof m.orbMode === 'boolean' ? { type: 'SET_ORB_MODE', orbMode: m.orbMode } : null;
+    case 'SET_YUI_ENABLED':
+      return typeof m.enabled === 'boolean' ? { type: 'SET_YUI_ENABLED', enabled: m.enabled } : null;
     case 'UPSERT_WIDGET': {
       const widget = sanitizeWidget(m.widget);
       return widget ? { type: 'UPSERT_WIDGET', widget } : null;
@@ -408,6 +412,8 @@ export function applySyncMessage(state: SceneState, msg: SyncMessage): SceneStat
       return { ...state, deckIndex: Math.floor(clamp(msg.index, 0, MAX_WIDGETS - 1)) };
     case 'SET_ORB_MODE':
       return { ...state, orbMode: msg.orbMode };
+    case 'SET_YUI_ENABLED':
+      return { ...state, yuiEnabled: msg.enabled };
     case 'UPSERT_WIDGET': {
       const idx = state.widgets.findIndex((w) => w.id === msg.widget.id);
       if (idx < 0 && state.widgets.length >= MAX_WIDGETS) return state;
@@ -566,6 +572,14 @@ export class HoloStore {
 
   toggleOrbMode(): void {
     this.setOrbMode(!this.state.orbMode);
+  }
+
+  setYuiEnabled(enabled: boolean): void {
+    this.dispatch({ type: 'SET_YUI_ENABLED', enabled });
+  }
+
+  toggleYui(): void {
+    this.setYuiEnabled(!this.state.yuiEnabled);
   }
 
   cycleDeck(delta: number): void {

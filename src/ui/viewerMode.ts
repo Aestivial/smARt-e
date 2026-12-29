@@ -3,7 +3,13 @@ import { haptic, soundFx } from '../core/soundFx';
 import { stepWidgetScale, type HoloStore } from '../core/store';
 import type { SyncTransport } from '../core/sync';
 import { STYLE_PRESETS } from '../render/styles';
-import { HoloScene, ORB_WIDGET_ID, resolvePickCamera } from '../render/holoScene';
+import { HoloScene, ORB_WIDGET_ID, resolvePickCamera, YUI_COMPANION_ID } from '../render/holoScene';
+import {
+  clearYuiModelFromDb,
+  importYuiModelFile,
+  loadYuiModelFromDb,
+  parseYuiModelBuffer,
+} from '../render/yuiAssetLoader';
 import { estimateHandDepthM, type HandFrameState } from '../tracking/handGestures';
 import { HandOverlay } from '../tracking/handOverlay';
 import { HandTracker } from '../tracking/handTracker';
@@ -21,9 +27,11 @@ import {
 
 type LockPhase = 'gate' | 'scanning' | 'ready' | 'locked';
 
-const HAND_IDLE_CLEAR_MS = 450;
-const HOVER_DEPTH_TOLERANCE_M = 0.14;
-const PINCH_DEPTH_TOLERANCE_M = 0.28;
+const HAND_IDLE_CLEAR_MS = 900;
+const HOVER_DEPTH_TOLERANCE_M = 0.16;
+const DOUBLE_TAP_DEPTH_TOLERANCE_M = 0.36;
+const PINCH_DEPTH_TOLERANCE_M = 0.32;
+const PALM_CLOSE_WIDGET_EXCLUSION_RATIO = 0.24;
 
 export function mountViewerMode(
   root: HTMLElement,
@@ -72,7 +80,7 @@ export function mountViewerMode(
             <span class="mono ar-gate-tag">WEBXR · ARCORE</span>
             <h2 class="ar-gate-title">Launch AR Table</h2>
             <p class="ar-gate-desc" id="ar-gate-desc">
-              Lock the hologram to any surface with rear-camera hand tracking, real 3D hand occlusion, and finger-snap Orb control.
+              Lock the hologram to any surface with rear-camera hand tracking, 3D hand occlusion, palm Orb control, double-tap selection, corner pinch resize, and fist move.
             </p>
             <button class="lock-cta" id="btn-start-ar">
               <span class="lock-cta-inner">
@@ -169,8 +177,28 @@ export function mountViewerMode(
   syncUiTheme(initState.styleId);
 
   const holoScene = new HoloScene(renderer, viewerMaxDpr);
+  // Soft AR lighting rig so Yui (placeholder pixie & VRoid Studio .vrm/.glb) renders crisply in WebXR.
+  const yuiHemiLight = new THREE.HemisphereLight(0xf6fbff, 0x2e4258, 1.2);
+  const yuiKeyLight = new THREE.DirectionalLight(0xfff4df, 0.9);
+  yuiKeyLight.position.set(0.4, 1.1, 0.8);
+  holoScene.scene.add(yuiHemiLight, yuiKeyLight);
   holoScene.syncState(initState);
   holoScene.setTableVisible(false);
+
+  void loadYuiModelFromDb().then(async (rec) => {
+    if (!rec || disposed) return;
+    try {
+      const loaded = await parseYuiModelBuffer(rec.buffer, rec.name);
+      if (disposed) {
+        loaded.dispose();
+        return;
+      }
+      holoScene.setYuiModel(loaded);
+      if (dockOpen && activeTab === 'scene') renderDock();
+    } catch {
+      // Ignore corrupt saved assets and keep placeholder pixie.
+    }
+  });
 
   const handOverlay = new HandOverlay(handCanvasEl);
 
@@ -198,18 +226,23 @@ export function mountViewerMode(
   let handsStatusText = 'Rear AR camera (zero prompt)';
   let camRotMode: CameraRotMode = 'auto';
   let lastHandFrameMs = 0;
+  let lastDetectedHands = 0;
   let lastHandDepthM: number | null = null;
   let lastDiagUpdateMs = 0;
+  let lastOverlayW = 0;
+  let lastOverlayH = 0;
   let lastHoveredWidgetId: string | null = null;
   let lastTwoHandRatio = 1;
 
-  // Direct hand pinch-drag / corner-resize state inside #view AR.
+  // Direct hand gesture interaction state inside #view AR.
   let handGrabWidgetId: string | null = null;
-  let handDragMode: 'none' | 'move' | 'corner' = 'none';
+  let handDragMode: 'none' | 'fist' | 'corner' = 'none';
   let handDragY = 0.14;
   let handOffsetX = 0;
   let handOffsetZ = 0;
   let handResizeRefRadius = 60;
+  let lastPalmScreenX: number | null = null;
+  let lastPalmScreenY: number | null = null;
 
   // Multi-touch interaction state (tap pop, body drag, corner drag ±25%, two-finger pinch ±25%).
   const activePointers = new Map<number, { x: number; y: number }>();
@@ -238,15 +271,24 @@ export function mountViewerMode(
   };
 
   const getHandDiagText = (): string => {
+    const d = xrProvider?.getCameraDiagnostics();
     const camLabel = !sessionActive
       ? 'Rear AR Cam (Standby)'
       : xrProvider?.hasCameraAccess()
-        ? 'Rear AR Cam'
+        ? `${d?.camW || 0}×${d?.camH || 0}→${d?.outW || 0}×${d?.outH || 0}`
         : 'No camera-access';
-    const hz = handsEnabled && handModelReady ? `${Math.round(handTracker.getFps())} Hz` : '0 Hz';
-    const occ = handsEnabled && handModelReady ? 'Occlusion ON' : 'Occlusion OFF';
+    const rotDeg = d ? d.rotSteps * 90 : 0;
+    const hz = handsEnabled && handModelReady ? `${Math.round(handTracker.getFps())}Hz` : '0Hz';
+    const del = handTracker.getDelegate();
+    const mode = d?.mode ?? 'idle';
+    const luma = d?.meanLuma ?? 0;
+    const blk = d?.blackFrames ?? 0;
+    const rErr = d?.readErrors ?? 0;
+    const err = d?.lastGlError ?? 0;
     const depth = lastHandDepthM !== null ? `${lastHandDepthM.toFixed(2)}m` : '—';
-    return `${camLabel} · ${hz} · ${occ} · ${depth}`;
+    const mpErr = handTracker.getLastError();
+    const base = `${camLabel} · r${rotDeg}° · L${luma}${blk > 0 ? ` blk:${blk}` : ''}${rErr > 0 ? ` rErr:${rErr}` : ''} · ${mode} · gl:${err} · ${del} ${hz} · ${lastDetectedHands}H · ${depth}`;
+    return mpErr ? `${base} · ERR: ${mpErr.slice(0, 48)}` : base;
   };
 
   const applyScaleStep = (widgetId: string, dir: 1 | -1) => {
@@ -266,19 +308,44 @@ export function mountViewerMode(
 
   const clearHandState = () => {
     holoScene.clearHandOcclusion();
+    holoScene.setCornerHandleActive(null);
     handOverlay.clear();
+    lastDetectedHands = 0;
     lastHandDepthM = null;
     lastHoveredWidgetId = null;
+    lastPalmScreenX = null;
+    lastPalmScreenY = null;
     handGrabWidgetId = null;
     handDragMode = 'none';
     lastTwoHandRatio = 1;
+  };
+
+  const getGestureContext = () => {
+    const stNow = store.getState();
+    const selId = stNow.selectedWidgetId;
+    const widgetSelected = Boolean(
+      userLocked && !stNow.orbMode && stNow.layoutMode === 'table' && selId,
+    );
+    let allowPalmClose = true;
+    if (widgetSelected && selId && lastPalmScreenX !== null && lastPalmScreenY !== null) {
+      const center = holoScene.getWidgetScreenCenter(selId, getActiveCamera());
+      const vw = Math.max(1, window.innerWidth);
+      const vh = Math.max(1, window.innerHeight);
+      if (center) {
+        const d = Math.hypot(lastPalmScreenX - center.x, lastPalmScreenY - center.y);
+        if (d < Math.min(vw, vh) * PALM_CLOSE_WIDGET_EXCLUSION_RATIO) {
+          allowPalmClose = false;
+        }
+      }
+    }
+    return { orbMode: stNow.orbMode, widgetSelected, allowPalmClose };
   };
 
   const handleHandFrame = (frame: HandFrameState) => {
     if (disposed || !handsEnabled) return;
     const nowMs = performance.now();
     const stNow = store.getState();
-    const style = STYLE_PRESETS[stNow.styleId] ?? STYLE_PRESETS['bpad-glass'];
+    const style = STYLE_PRESETS[stNow.styleId] ?? STYLE_PRESETS.sao;
     const activeCam = getActiveCamera();
     const eyeCam = resolvePickCamera(activeCam);
     const projElements =
@@ -292,23 +359,31 @@ export function mountViewerMode(
     }
 
     lastHandFrameMs = nowMs;
+    lastDetectedHands = frame.landmarks.length;
+    const activeIdx = Math.max(0, frame.poses.findIndex((p) => p !== 'idle'));
+    const h0 = frame.landmarks[activeIdx] ?? frame.landmarks[0];
+    if (h0 && h0.length >= 18) {
+      lastPalmScreenX = ((h0[0].x + h0[5].x + h0[9].x + h0[13].x + h0[17].x) * 0.2) * vw;
+      lastPalmScreenY = ((h0[0].y + h0[5].y + h0[9].y + h0[13].y + h0[17].y) * 0.2) * vh;
+    }
+
     const depthsM = frame.landmarks.map((hand) =>
       estimateHandDepthM(hand, projElements, vw, vh),
     );
     lastHandDepthM = depthsM[0] ?? frame.cursor?.depthM ?? null;
 
-    // 1. Real 3D WebGL depth occlusion + Quest-style translucent Fresnel rim shell.
+    // 1. Real 3D WebGL depth occlusion (pass 1 exact depth mask, pass 2 soft glass rim).
     holoScene.updateHandOcclusion(frame.landmarks, depthsM, activeCam);
 
-    // 2. Meta Quest-style 2D holographic hand overlay (rear AR camera => mirror: false).
+    // 2. Single seamless translucent glove overlay (rear AR camera => mirror: false).
     handOverlay.render(frame, {
       primary: style.primaryHex,
       secondary: style.secondaryHex,
       accent: style.accentHex,
     });
 
-    // 3. Smart depth-aware hover highlight when index tip approaches a widget.
-    if (userLocked && frame.cursor && !frame.cursor.pinching && !handGrabWidgetId) {
+    // 3. Subtle depth-aware hover pulse when pointing near a widget.
+    if (userLocked && frame.pose === 'point' && frame.cursor && !handGrabWidgetId) {
       const hx = frame.cursor.x * vw;
       const hy = frame.cursor.y * vh;
       const hoverHit = holoScene.pickTargetAt(hx, hy, activeCam);
@@ -326,22 +401,74 @@ export function mountViewerMode(
       } else {
         lastHoveredWidgetId = null;
       }
+    } else if (frame.pose !== 'point') {
+      lastHoveredWidgetId = null;
     }
 
-    // 4. Direct hand gesture actions (snap works anytime; widget grab/scale when locked).
+    // 4. Calibrated gesture vocabulary:
+    //    - Open palm outwards -> expand Orb to full table
+    //    - Close palm inwards -> collapse table to floating Orb
+    //    - Double-tap widget  -> select widget
+    //    - Pinch corner + drag (when selected) -> resize ±25%
+    //    - Make fist + move (when selected)    -> move widget on table
     for (const ev of frame.events) {
       const px = ev.x * vw;
       const py = ev.y * vh;
 
-      if (ev.type === 'snap') {
-        soundFx.play('snap');
-        haptic(20);
-        store.toggleOrbMode();
-        showToast(store.getState().orbMode ? 'Snap → Orb collapsed' : 'Snap → Table expanded', 1400);
+      if (ev.type === 'palm-open') {
+        if (store.getState().orbMode) {
+          store.setOrbMode(false);
+          showToast('Open palm → Table expanded', 1400);
+        }
+        continue;
+      }
+
+      if (ev.type === 'palm-close') {
+        if (!store.getState().orbMode && !handGrabWidgetId) {
+          store.setOrbMode(true);
+          showToast('Closed palm → Orb collapsed', 1400);
+        }
         continue;
       }
 
       if (!userLocked) continue;
+
+      if (ev.type === 'double-tap') {
+        const hit = holoScene.pickTargetAt(px, py, activeCam);
+        if (!hit) continue;
+
+        if (hit.widgetId === YUI_COMPANION_ID) {
+          holoScene.triggerYuiTwirl();
+          soundFx.play('ready');
+          haptic(12);
+          showToast('Yui!', 1000);
+          continue;
+        }
+
+        if (store.getState().orbMode || hit.widgetId === ORB_WIDGET_ID) {
+          store.setOrbMode(false);
+          showToast('Orb expanded', 1200);
+          continue;
+        }
+
+        const wDepth = holoScene.getWidgetDepthM(hit.widgetId, activeCam);
+        if (
+          lastHandDepthM !== null &&
+          wDepth !== null &&
+          Math.abs(lastHandDepthM - wDepth) > DOUBLE_TAP_DEPTH_TOLERANCE_M
+        ) {
+          continue;
+        }
+
+        const w = store.getState().widgets.find((item) => item.id === hit.widgetId);
+        if (!w) continue;
+        store.selectWidget(hit.widgetId);
+        holoScene.triggerTapFeedback(hit.widgetId);
+        soundFx.play('tap');
+        haptic(14);
+        showToast(`Selected: ${w.label} · Pinch corner or fist-move`, 1600);
+        continue;
+      }
 
       if (ev.type === 'two-hand-scale' && typeof ev.scaleRatio === 'number') {
         const selId = store.getState().selectedWidgetId;
@@ -359,17 +486,14 @@ export function mountViewerMode(
 
       if (ev.type === 'pinch-start') {
         lastTwoHandRatio = 1;
+        const curState = store.getState();
+        const selId = curState.selectedWidgetId;
+        if (!selId || curState.orbMode || curState.layoutMode !== 'table') continue;
+
         const hit = holoScene.pickTargetAt(px, py, activeCam);
-        if (!hit) continue;
+        if (!hit || !hit.isResizeHandle || hit.widgetId !== selId) continue;
 
-        if (store.getState().orbMode || hit.widgetId === ORB_WIDGET_ID) {
-          haptic(18);
-          store.toggleOrbMode();
-          showToast(store.getState().orbMode ? 'Orb collapsed' : 'Orb expanded', 1200);
-          continue;
-        }
-
-        const wDepth = holoScene.getWidgetDepthM(hit.widgetId, activeCam);
+        const wDepth = holoScene.getWidgetDepthM(selId, activeCam);
         if (
           lastHandDepthM !== null &&
           wDepth !== null &&
@@ -378,69 +502,87 @@ export function mountViewerMode(
           continue;
         }
 
-        const w = store.getState().widgets.find((item) => item.id === hit.widgetId);
+        const w = curState.widgets.find((item) => item.id === selId);
         if (!w) continue;
 
-        handGrabWidgetId = hit.widgetId;
-        store.selectWidget(hit.widgetId);
-        holoScene.triggerTapFeedback(hit.widgetId);
+        handGrabWidgetId = selId;
+        handDragMode = 'corner';
+        holoScene.setCornerHandleActive(selId);
+        holoScene.triggerTapFeedback(selId);
         soundFx.play('tap');
         haptic(14);
-        showToast(`Pinched: ${w.label}`, 1000);
-
-        if (hit.isResizeHandle) {
-          const center = holoScene.getWidgetScreenCenter(hit.widgetId, activeCam);
-          handResizeRefRadius = center
-            ? Math.max(22, Math.hypot(px - center.x, py - center.y))
-            : 60;
-          handDragMode = 'corner';
-        } else if (store.getState().layoutMode === 'table' && w.type !== 'radar-grid') {
-          const planeHit = holoScene.projectPointerToTableXZ(px, py, activeCam, w.position.y);
-          if (planeHit) {
-            handDragY = w.position.y;
-            handOffsetX = w.position.x - planeHit.x;
-            handOffsetZ = w.position.z - planeHit.z;
-            handDragMode = 'move';
-          }
-        }
+        const center = holoScene.getWidgetScreenCenter(selId, activeCam);
+        handResizeRefRadius = center
+          ? Math.max(22, Math.hypot(px - center.x, py - center.y))
+          : 60;
+        showToast(`Resizing ${w.label} (±25%)`, 1100);
         continue;
       }
 
-      if (ev.type === 'pinch-move' && handGrabWidgetId) {
-        if (handDragMode === 'corner') {
-          const center = holoScene.getWidgetScreenCenter(handGrabWidgetId, activeCam);
-          if (!center) continue;
-          const radius = Math.max(12, Math.hypot(px - center.x, py - center.y));
-          const ratio = radius / handResizeRefRadius;
-          if (ratio >= 1.2) {
-            applyScaleStep(handGrabWidgetId, 1);
-            handResizeRefRadius = radius;
-          } else if (ratio <= 0.82) {
-            applyScaleStep(handGrabWidgetId, -1);
-            handResizeRefRadius = radius;
-          }
-        } else if (handDragMode === 'move') {
-          const planeHit = holoScene.projectPointerToTableXZ(px, py, activeCam, handDragY);
-          if (!planeHit) continue;
-          const w = store.getState().widgets.find((item) => item.id === handGrabWidgetId);
-          if (!w) continue;
-          store.upsertWidget({
-            ...w,
-            position: {
-              x: Number(Math.max(-1.2, Math.min(1.2, planeHit.x + handOffsetX)).toFixed(3)),
-              y: w.position.y,
-              z: Number(Math.max(-1.2, Math.min(1.2, planeHit.z + handOffsetZ)).toFixed(3)),
-            },
-          });
+      if (ev.type === 'pinch-move' && handGrabWidgetId && handDragMode === 'corner') {
+        const center = holoScene.getWidgetScreenCenter(handGrabWidgetId, activeCam);
+        if (!center) continue;
+        const radius = Math.max(12, Math.hypot(px - center.x, py - center.y));
+        const ratio = radius / handResizeRefRadius;
+        if (ratio >= 1.2) {
+          applyScaleStep(handGrabWidgetId, 1);
+          handResizeRefRadius = radius;
+        } else if (ratio <= 0.82) {
+          applyScaleStep(handGrabWidgetId, -1);
+          handResizeRefRadius = radius;
         }
         continue;
       }
 
       if (ev.type === 'pinch-end') {
-        if (handGrabWidgetId) {
+        if (handGrabWidgetId && handDragMode === 'corner') {
           handGrabWidgetId = null;
           handDragMode = 'none';
+          holoScene.setCornerHandleActive(null);
           lastTwoHandRatio = 1;
+          updateSelectionBar();
+        }
+        continue;
+      }
+
+      if (ev.type === 'fist-start') {
+        const curState = store.getState();
+        const selId = curState.selectedWidgetId;
+        if (!selId || curState.orbMode || curState.layoutMode !== 'table') continue;
+        const w = curState.widgets.find((item) => item.id === selId);
+        if (!w || w.type === 'radar-grid') continue;
+        const planeHit = holoScene.projectPointerToTableXZ(px, py, activeCam, w.position.y);
+        if (!planeHit) continue;
+        handGrabWidgetId = selId;
+        handDragMode = 'fist';
+        handDragY = w.position.y;
+        handOffsetX = w.position.x - planeHit.x;
+        handOffsetZ = w.position.z - planeHit.z;
+        haptic(12);
+        showToast(`Moving: ${w.label}`, 1000);
+        continue;
+      }
+
+      if (ev.type === 'fist-move' && handGrabWidgetId && handDragMode === 'fist') {
+        const planeHit = holoScene.projectPointerToTableXZ(px, py, activeCam, handDragY);
+        if (!planeHit) continue;
+        const w = store.getState().widgets.find((item) => item.id === handGrabWidgetId);
+        if (!w) continue;
+        store.upsertWidget({
+          ...w,
+          position: {
+            x: Number(Math.max(-1.2, Math.min(1.2, planeHit.x + handOffsetX)).toFixed(3)),
+            y: w.position.y,
+            z: Number(Math.max(-1.2, Math.min(1.2, planeHit.z + handOffsetZ)).toFixed(3)),
+          },
+        });
+        continue;
+      }
+
+      if (ev.type === 'fist-end') {
+        if (handGrabWidgetId && handDragMode === 'fist') {
+          handGrabWidgetId = null;
+          handDragMode = 'none';
           updateSelectionBar();
         }
       }
@@ -510,7 +652,7 @@ export function mountViewerMode(
     if (!silentIfUnavailable) showToast('Loading rear AR hand tracking…', 1600);
 
     try {
-      const ok = await handTracker.loadModelOnly();
+      const ok = await handTracker.loadModelOnly('CPU');
       if (disposed || !handsLoading) {
         if (disposed) stopHands();
         return;
@@ -528,7 +670,7 @@ export function mountViewerMode(
       handsStatusText = 'Rear AR camera active';
       syncQuickPills();
       if (dockOpen && activeTab === 'system') renderDock();
-      showToast('Rear AR Hands active · Pinch, Drag or Snap', 2000);
+      showToast('Rear AR Hands active · Open/close palm, 2× tap, pinch corner, fist move', 2200);
     } catch (err) {
       if (disposed || !handsLoading) return;
       const msg = err instanceof Error ? err.message : 'Model load failed';
@@ -612,11 +754,26 @@ export function mountViewerMode(
   };
   document.addEventListener('visibilitychange', onVisibilityChange);
 
+  const syncOverlaySize = () => {
+    const rect = overlayEl.getBoundingClientRect();
+    const rw = Math.round(rect.width > 0 ? rect.width : window.innerWidth);
+    const rh = Math.round(rect.height > 0 ? rect.height : window.innerHeight);
+    if (rw > 0 && rh > 0 && (rw !== lastOverlayW || rh !== lastOverlayH)) {
+      lastOverlayW = rw;
+      lastOverlayH = rh;
+      handOverlay.resize(rw, rh);
+    }
+  };
+
+  const overlayResizeObserver =
+    typeof ResizeObserver !== 'undefined' ? new ResizeObserver(syncOverlaySize) : null;
+  overlayResizeObserver?.observe(overlayEl);
+
   const resize = () => {
     const w = Math.max(1, window.innerWidth);
     const h = Math.max(1, window.innerHeight);
     renderer.setSize(w, h, false);
-    handOverlay.resize(w, h);
+    syncOverlaySize();
     camera.aspect = w / h;
     camera.updateProjectionMatrix();
   };
@@ -655,6 +812,8 @@ export function mountViewerMode(
       state: st,
       fps: liveFps,
       syncStatus: sync.getStatus(),
+      yuiModelName: holoScene.getYuiModelName(),
+      hasCustomYui: holoScene.hasCustomYuiModel(),
       handsSupported: true,
       handsActive: handsEnabled,
       handsStatusText,
@@ -683,6 +842,49 @@ export function mountViewerMode(
         camRotMode = mode;
         xrProvider?.setCameraRotationMode(mode);
         showToast(`AR Cam rotation: ${mode === 'auto' ? 'Auto' : `${mode}°`}`, 1200);
+        renderDock();
+      },
+      onUploadYui(file) {
+        showToast(`Loading ${file.name}…`, 1500);
+        void importYuiModelFile(file)
+          .then((asset) => {
+            if (disposed) {
+              asset.dispose();
+              return;
+            }
+            holoScene.setYuiModel(asset);
+            soundFx.play('ready');
+            showToast(`Loaded Yui: ${asset.name}`, 1800);
+            renderDock();
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : 'Unable to load model';
+            showToast(msg, 2600);
+          });
+      },
+      onLoadMixamoYui() {
+        showToast('Loading Yui VRM + Mixamo…', 2000);
+        void import('../render/yuiVrmStage')
+          .then(({ loadYuiAssetForCompanion }) => loadYuiAssetForCompanion())
+          .then(({ asset }) => {
+            if (disposed) {
+              asset.dispose();
+              return;
+            }
+            holoScene.setYuiModel(asset);
+            soundFx.play('ready');
+            showToast('Yui VRM + Mixamo ready · Tap Yui to wave', 2000);
+            renderDock();
+          })
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : 'Unable to load Mixamo Yui';
+            showToast(msg, 2800);
+          });
+      },
+      onResetYui() {
+        holoScene.setYuiModel(null);
+        void clearYuiModelFromDb();
+        showToast('Yui reset to placeholder pixie', 1400);
         renderDock();
       },
     });
@@ -784,7 +986,7 @@ export function mountViewerMode(
     holoScene.triggerLockPulse();
     soundFx.play('lock');
     haptic(24);
-    showToast('Locked · Pinch widgets, drag, or snap Orb', 2200);
+    showToast('Locked · 2× tap to select, pinch corner, fist move, or palm Orb', 2400);
   });
 
   relockBtn.addEventListener('click', () => {
@@ -870,6 +1072,14 @@ export function mountViewerMode(
       return;
     }
 
+    if (hit.widgetId === YUI_COMPANION_ID) {
+      holoScene.triggerYuiTwirl();
+      soundFx.play('ready');
+      haptic(12);
+      showToast('Yui!', 1000);
+      return;
+    }
+
     if (store.getState().orbMode || hit.widgetId === ORB_WIDGET_ID) {
       haptic(18);
       store.toggleOrbMode();
@@ -897,6 +1107,7 @@ export function mountViewerMode(
         ? Math.max(22, Math.hypot(ev.clientX - center.x, ev.clientY - center.y))
         : 60;
       dragMode = 'corner';
+      holoScene.setCornerHandleActive(hit.widgetId);
       showToast(`Drag corner to resize ${w.label} (±25%)`, 1100);
       return;
     }
@@ -996,6 +1207,7 @@ export function mountViewerMode(
     activeWidgetId = null;
     activePointerId = null;
     dragMoved = false;
+    holoScene.setCornerHandleActive(null);
     updateSelectionBar();
     if (dockOpen && !isInteractingWithInput()) renderDock();
   };
@@ -1015,6 +1227,7 @@ export function mountViewerMode(
         handDragMode = 'none';
         dragMode = 'none';
         activeWidgetId = null;
+        holoScene.setCornerHandleActive(null);
       }
       soundFx.play(st.orbMode ? 'converge' : 'diverge');
       haptic(st.orbMode ? 20 : 14);
@@ -1057,7 +1270,9 @@ export function mountViewerMode(
             : 'scanning';
 
         holoScene.setTableVisible(userLocked);
-        scanFillEl.style.width = `${phase === 'ready' ? 100 : 28 + Math.round(18 * Math.sin(elapsedSec * 2.5))}%`;
+        if (phase !== 'locked') {
+          scanFillEl.style.width = `${phase === 'ready' ? 100 : 28 + Math.round(18 * Math.sin(elapsedSec * 2.5))}%`;
+        }
 
         if (phase !== lastPhase) {
           lastPhase = phase;
@@ -1089,37 +1304,74 @@ export function mountViewerMode(
           }
         }
 
-        // Feed downscaled rear AR camera texture to MediaPipe HandTracker (no getUserMedia!).
-        if (handsEnabled && handModelReady) {
-          const camCanvas = xrProvider.sampleCameraCanvas(nowMs, 66);
-          if (camCanvas) {
-            handTracker.processFrame(camCanvas, nowMs);
-          }
-          if (lastHandFrameMs > 0 && performance.now() - lastHandFrameMs > HAND_IDLE_CLEAR_MS) {
-            clearHandState();
-            lastHandFrameMs = 0;
-          }
-        }
-
         // Live lightweight diagnostics update inside System tab without thrashing DOM.
         if (dockOpen && activeTab === 'system' && nowMs - lastDiagUpdateMs > 260) {
           lastDiagUpdateMs = nowMs;
           const diagEl = dockEl.querySelector<HTMLElement>('#cc-hand-diag');
           if (diagEl) diagEl.textContent = getHandDiagText();
+          const previewEl = dockEl.querySelector<HTMLCanvasElement>('#cc-cam-preview');
+          const lastCam = xrProvider.getLastCameraCanvas();
+          if (previewEl && lastCam && lastCam.width > 0 && lastCam.height > 0) {
+            const pTargetH = 72;
+            const pTargetW = Math.max(32, Math.round((lastCam.width / lastCam.height) * pTargetH));
+            if (previewEl.width !== pTargetW || previewEl.height !== pTargetH) {
+              previewEl.width = pTargetW;
+              previewEl.height = pTargetH;
+              previewEl.style.width = `${pTargetW}px`;
+              previewEl.style.height = `${pTargetH}px`;
+            }
+            const pctx = previewEl.getContext('2d');
+            if (pctx) {
+              pctx.clearRect(0, 0, previewEl.width, previewEl.height);
+              pctx.drawImage(lastCam, 0, 0, previewEl.width, previewEl.height);
+            }
+          }
         }
 
-        const telemetry = holoScene.update(dt, elapsedSec, {
-          trackingState: tracking.state,
-          visibleTags: 0,
-          confidence: tracking.confidence,
-          cameraDistanceM: tracking.cameraDistanceM,
-          peerStatus: sync.getStatus(),
-        });
+        const telemetry = holoScene.update(
+          dt,
+          elapsedSec,
+          {
+            trackingState: tracking.state,
+            visibleTags: 0,
+            confidence: tracking.confidence,
+            cameraDistanceM: tracking.cameraDistanceM,
+            peerStatus: sync.getStatus(),
+          },
+          getActiveCamera(),
+        );
         liveFps = telemetry.fps;
       }
     }
 
+    // Render AR scene FIRST so async camera-access PBO downscale & MediaPipe CPU inference never
+    // interrupt the current WebXR frame pass (overlay size tracked via ResizeObserver, zero reflow).
     renderer.render(holoScene.scene, camera);
+
+    if (sessionActive && xrProvider && handsEnabled && handModelReady && handTracker.getStatus() !== 'error') {
+      const camCanvas = xrProvider.sampleCameraCanvas(nowMs, 85);
+      if (camCanvas) {
+        const activeCam = getActiveCamera();
+        const eyeCam = resolvePickCamera(activeCam);
+        const projElements =
+          xrProvider.getLatestViewProjection()?.elements ?? eyeCam.projectionMatrix.elements;
+        handTracker.processFrame(
+          camCanvas,
+          nowMs,
+          {
+            projMatrixElements: projElements,
+            viewportW: Math.max(1, lastOverlayW || window.innerWidth),
+            viewportH: Math.max(1, lastOverlayH || window.innerHeight),
+          },
+          getGestureContext(),
+        );
+      }
+      if (lastHandFrameMs > 0 && performance.now() - lastHandFrameMs > HAND_IDLE_CLEAR_MS) {
+        lastDetectedHands = 0;
+        clearHandState();
+        lastHandFrameMs = 0;
+      }
+    }
   });
 
   return {
@@ -1128,12 +1380,14 @@ export function mountViewerMode(
       if (toastTimer) clearTimeout(toastTimer);
       renderer.setAnimationLoop(null);
       window.removeEventListener('resize', resize);
+      overlayResizeObserver?.disconnect();
       document.removeEventListener('visibilitychange', onVisibilityChange);
       unsubStore();
       unsubReanchor();
       stopHands();
       handOverlay.dispose();
       xrProvider?.stop();
+      holoScene.scene.remove(yuiHemiLight, yuiKeyLight);
       holoScene.dispose();
       renderer.dispose();
     },

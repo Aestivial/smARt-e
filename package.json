@@ -16,6 +16,7 @@
     "vitest": "^5.1.2"
   },
   "dependencies": {
+    "@pixiv/three-vrm": "^3.7.0",
     "js-aruco2": "^2.0.0",
     "peerjs": "^1.5.5",
     "qrcode": "^1.5.4",

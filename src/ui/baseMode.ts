@@ -307,7 +307,7 @@ export function mountBaseMode(
     if (disposed) return;
     const t = (now - startMs) / 1000;
     const st = store.getState();
-    const style = STYLE_PRESETS[st.styleId] ?? STYLE_PRESETS['bpad-glass'];
+    const style = STYLE_PRESETS[st.styleId] ?? STYLE_PRESETS.sao;
     drawEmitterPad(ctx, canvas.width, canvas.height, style.primaryHex, style.secondaryHex, t, st.powered);
     const nextStatus = sync.getStatus();
     if (nextStatus !== syncStatus) {

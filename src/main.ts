@@ -6,6 +6,7 @@ import { mountBaseMode, type ModeController } from './ui/baseMode';
 import { ICONS, renderStyleChips, syncUiTheme } from './ui/controlsHelper';
 import { mountSimulatorMode } from './ui/simulatorMode';
 import { mountViewerMode } from './ui/viewerMode';
+import { mountYuiPreviewMode } from './ui/yuiPreviewMode';
 
 const appEl = document.querySelector<HTMLDivElement>('#app')!;
 const store = new HoloStore();
@@ -58,10 +59,10 @@ function mountHomeMode(): ModeController {
               </svg>
             </div>
             <div>
-              <span class="home-eyebrow">smARt-e // Spatial OS</span>
+              <span class="home-eyebrow">smARt-e // Aincrad OS</span>
               <h1 class="home-title">HoloDeck</h1>
               <p class="home-subtitle">
-                Dual-phone WebAR workspace with real-time hand tracking, acoustic finger-snap Orb collapse, and low-latency table sync.
+                Sword Art Online-themed WebAR hub with a fixed central Orb, orbiting Yui AI companion (.vrm / .glb ready), and seamless hand gestures.
               </p>
             </div>
           </header>
@@ -73,7 +74,7 @@ function mountHomeMode(): ModeController {
                 <span class="mode-card-tag">Phone 01 · AR</span>
               </div>
               <h2>AR Viewer</h2>
-              <p>WebXR ARCore table lock with direct touch, Orb collapse, and native Snap Mic control.</p>
+              <p>WebXR ARCore table lock with rear-camera hand glove, Yui companion, and palm/fist/pinch gestures.</p>
               <span class="mode-card-cta">Launch AR ${ICONS.arrowRight}</span>
             </button>
 
@@ -93,7 +94,7 @@ function mountHomeMode(): ModeController {
                 <span class="mode-card-tag">Desktop · 3D</span>
               </div>
               <h2>Workbench</h2>
-              <p>Orbit the live desk in 3D, test themes, and run webcam Hand Tracking + Snap Mic.</p>
+              <p>Orbit the live desk in 3D, swap themes, drop in a VRoid Studio .vrm Yui, and test gestures.</p>
               <span class="mode-card-cta">Open Sandbox ${ICONS.arrowRight}</span>
             </button>
           </section>
@@ -103,6 +104,7 @@ function mountHomeMode(): ModeController {
               ${renderStyleChips(st.styleId)}
             </div>
             <div class="home-join">
+              <button class="hud-btn small" id="btn-launch-yui">Yui VRM Stage</button>
               <input class="hud-input" id="input-home-room" maxlength="6" placeholder="ROOM" aria-label="Room pairing code" />
               <button class="hud-btn primary small" id="btn-home-join">Join AR</button>
             </div>
@@ -114,6 +116,7 @@ function mountHomeMode(): ModeController {
     appEl.querySelector('#btn-launch-view')?.addEventListener('click', () => navigate('#view'));
     appEl.querySelector('#btn-launch-base')?.addEventListener('click', () => navigate('#base'));
     appEl.querySelector('#btn-launch-sim')?.addEventListener('click', () => navigate('#sim'));
+    appEl.querySelector('#btn-launch-yui')?.addEventListener('click', () => navigate('#yui'));
 
     appEl.querySelectorAll<HTMLButtonElement>('[data-style]').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -160,6 +163,8 @@ function renderRoute(): void {
     currentMode = mountViewerMode(appEl, store, sync, navigate, room);
   } else if (hash.startsWith('#sim')) {
     currentMode = mountSimulatorMode(appEl, store, sync, navigate);
+  } else if (hash.startsWith('#yui')) {
+    currentMode = mountYuiPreviewMode(appEl, navigate);
   } else {
     currentMode = mountHomeMode();
   }

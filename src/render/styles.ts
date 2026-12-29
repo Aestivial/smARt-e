@@ -1,6 +1,21 @@
 import type { StyleConfig, StylePresetId } from '../core/types';
 
 export const STYLE_PRESETS: Record<StylePresetId, StyleConfig> = {
+  sao: {
+    id: 'sao',
+    name: 'Sword Art Online · Aincrad',
+    shortName: 'SAO',
+    primaryHex: '#7ce2ff',
+    secondaryHex: '#ffcb57',
+    accentHex: '#f7fbff',
+    bgTintHex: '#07111e',
+    glassTintHex: '#0d2036',
+    glassOpacity: 0.64,
+    streakStrength: 0.68,
+    gridOpacity: 0.36,
+    scanlineSpeed: 2.2,
+    glowIntensity: 1.08,
+  },
   'bpad-glass': {
     id: 'bpad-glass',
     name: 'Holo B-Pad Frosted Glass',
@@ -94,6 +109,7 @@ export const STYLE_PRESETS: Record<StylePresetId, StyleConfig> = {
 };
 
 export const STYLE_ORDER: StylePresetId[] = [
+  'sao',
   'bpad-glass',
   'jarvis',
   'cyberpunk',
@@ -103,7 +119,7 @@ export const STYLE_ORDER: StylePresetId[] = [
 ];
 
 export function applyStyleCssVars(styleId: StylePresetId, root: HTMLElement = document.documentElement): StyleConfig {
-  const s = STYLE_PRESETS[styleId] ?? STYLE_PRESETS['bpad-glass'];
+  const s = STYLE_PRESETS[styleId] ?? STYLE_PRESETS.sao;
   root.style.setProperty('--holo-primary', s.primaryHex);
   root.style.setProperty('--holo-secondary', s.secondaryHex);
   root.style.setProperty('--holo-accent', s.accentHex);

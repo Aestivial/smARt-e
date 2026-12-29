@@ -6,7 +6,19 @@ export interface HandPoint {
   z: number;
 }
 
-export type HandGestureType = 'pinch-start' | 'pinch-move' | 'pinch-end' | 'snap' | 'two-hand-scale';
+export type HandPose = 'idle' | 'open-palm' | 'fist' | 'pinch' | 'point';
+
+export type HandGestureType =
+  | 'pinch-start'
+  | 'pinch-move'
+  | 'pinch-end'
+  | 'double-tap'
+  | 'palm-open'
+  | 'palm-close'
+  | 'fist-start'
+  | 'fist-move'
+  | 'fist-end'
+  | 'two-hand-scale';
 
 export interface HandGestureEvent {
   type: HandGestureType;
@@ -31,15 +43,28 @@ export interface HandProjectionInfo {
   viewportH: number;
 }
 
+export interface HandGestureContext {
+  /** True when the scene is currently collapsed into the floating singularity Orb. */
+  orbMode?: boolean;
+  /** True when a widget is currently selected in table mode (enables fist-to-move). */
+  widgetSelected?: boolean;
+  /** When false (e.g., hand is near the selected widget), a fist prioritizes moving over collapsing. */
+  allowPalmClose?: boolean;
+}
+
 export interface HandFrameState {
   landmarks: HandPoint[][];
   handedness: string[];
   cursor: HandCursorState | null;
   events: HandGestureEvent[];
-  /** True while a hand has armed middle-to-thumb contact or is inside the post-contact snap window. */
-  snapArmed?: boolean;
-  /** Visual snap readiness/charge normalized in [0, 1]. */
-  snapCharge?: number;
+  /** Primary hand's current gesture pose (used to highlight ONLY active gestures). */
+  pose: HandPose;
+  /** Per-hand pose aligned 1:1 with `landmarks`. */
+  poses: HandPose[];
+  /** Progress in [0, 1] for the active gesture highlight (e.g., palm hold, pinch charge, fist drag). */
+  poseCharge: number;
+  /** Smoothed palm center when primary hand is making a fist. */
+  fistCentroid?: { x: number; y: number } | null;
 }
 
 export interface HandGestureDetectorOptions {
@@ -49,20 +74,30 @@ export interface HandGestureDetectorOptions {
   pinchExit?: number;
   /** Normalized distance used as 0% pinch strength for progressive charge feedback. */
   pinchOpenRef?: number;
-  /** Normalized middle-thumb contact distance that arms the snap state machine. */
-  snapContactDist?: number;
-  /** Maximum elapsed time (ms) from losing middle-thumb contact to completing a snap. */
-  snapWindowMs?: number;
-  /** Global refractory cooldown (ms) between emitted snap events. */
-  snapCooldownMs?: number;
-  /** Minimum middle-to-thumb separation increase (in palm-scale units) for a snap. */
-  snapMinSepDelta?: number;
-  /** Minimum relative middle-to-thumb separation velocity (palm-scale units / sec). */
-  snapVelocityThreshold?: number;
-  /** Minimum inward travel toward wrist/palm base (palm-scale units) so hand-open is rejected. */
-  snapMinInwardDrop?: number;
-  /** Minimum middle-to-wrist distance drop (palm-scale units) during snap motion. */
-  snapMinWristDrop?: number;
+  /** Hold duration (ms) to confirm an intentional open palm before emitting `palm-open`. */
+  palmOpenHoldMs?: number;
+  /** Minimum average adjacent fingertip spread (palm-scale units) required for `open-palm`. */
+  openPalmMinSpread?: number;
+  /** Window (ms) after seeing an open palm during which closing into a stationary fist triggers `palm-close`. */
+  palmCloseWindowMs?: number;
+  /** Stationary hold duration (ms) in a closed fist to emit `palm-close`. */
+  palmCloseHoldMs?: number;
+  /** Hold duration (ms) in a closed fist to engage `fist-start` when dragging a selected widget. */
+  fistEngageMs?: number;
+  /** Maximum normalized centroid drift allowed during a stationary `palm-close`. */
+  palmCloseMaxDrift?: number;
+  /** Minimum normalized cooldown (ms) between `palm-open` / `palm-close` Orb transitions. */
+  orbCooldownMs?: number;
+  /** Minimum gap (ms) between the two taps of a `double-tap`. */
+  doubleTapMinGapMs?: number;
+  /** Maximum gap (ms) between the two taps of a `double-tap`. */
+  doubleTapMaxGapMs?: number;
+  /** Maximum normalized screen distance between the two taps of a `double-tap`. */
+  doubleTapMaxDist?: number;
+  /** Minimum cooldown (ms) after emitting `double-tap`. */
+  doubleTapCooldownMs?: number;
+  /** Maximum duration (ms) of a single quick pinch-tap (longer pinches are resize grabs). */
+  quickPinchMaxMs?: number;
   /** Minimum normalized palm scale (wrist 0 to middle MCP 9) to accept detections. */
   minPalmScale?: number;
   /** One-Euro filter minCutoff for cursor smoothing. */
@@ -72,27 +107,22 @@ export interface HandGestureDetectorOptions {
 }
 
 const HAND_CONNECTIONS: ReadonlyArray<readonly [number, number]> = [
-  // Thumb
   [0, 1],
   [1, 2],
   [2, 3],
   [3, 4],
-  // Index
   [0, 5],
   [5, 6],
   [6, 7],
   [7, 8],
-  // Middle + palm arch
   [5, 9],
   [9, 10],
   [10, 11],
   [11, 12],
-  // Ring + palm arch
   [9, 13],
   [13, 14],
   [14, 15],
   [15, 16],
-  // Pinky + palm arch
   [13, 17],
   [0, 17],
   [17, 18],
@@ -101,60 +131,138 @@ const HAND_CONNECTIONS: ReadonlyArray<readonly [number, number]> = [
 ];
 
 const LM_WRIST = 0;
-const LM_THUMB_CMC = 1;
 const LM_THUMB_TIP = 4;
+const LM_INDEX_MCP = 5;
+const LM_INDEX_PIP = 6;
 const LM_INDEX_TIP = 8;
 const LM_MIDDLE_MCP = 9;
+const LM_MIDDLE_PIP = 10;
 const LM_MIDDLE_TIP = 12;
 const LM_RING_MCP = 13;
+const LM_RING_PIP = 14;
+const LM_RING_TIP = 16;
+const LM_PINKY_MCP = 17;
+const LM_PINKY_PIP = 18;
+const LM_PINKY_TIP = 20;
 const REQUIRED_LANDMARKS = 21;
 
-interface SnapContactSample {
+type FingerName = 'index' | 'middle' | 'ring' | 'pinky';
+type FingerState = 'extended' | 'curled' | 'neutral';
+
+interface TapRecord {
   tsMs: number;
-  m2t: number;
-  m2w: number;
-  m2cmc: number;
-  m2r: number;
-  m2axis: number;
+  x: number;
+  y: number;
+  palmX: number;
+  palmY: number;
+  kind: 'pinch' | 'poke';
+}
+
+interface FingerFlags {
+  thumb: boolean;
+  index: FingerState;
+  middle: FingerState;
+  ring: FingerState;
+  pinky: FingerState;
 }
 
 interface PerHandState {
   pinching: boolean;
   pinchStrength: number;
+  pinchStartedMs: number | null;
+  pinchStartX: number;
+  pinchStartY: number;
+  pinchMaxDrift: number;
   rawX: number;
   rawY: number;
+  palmX: number;
+  palmY: number;
   lastTsMs: number | null;
-  snapArmed: boolean;
-  snapContact: SnapContactSample | null;
-  snapPrevM2t: number | null;
-  snapPrevTsMs: number | null;
+  fingers: FingerFlags;
+
+  // Open-palm tracking (hysteresis + hold to prevent single-frame false opens).
+  openPalmSinceMs: number | null;
+  openPalmArmedMs: number | null; // Armed after brief confirm so quick open->close triggers palm-close.
+  openPalmEmitted: boolean;
+
+  // Fist / closing-palm tracking.
+  fistSinceMs: number | null;
+  fistAnchorX: number;
+  fistAnchorY: number;
+  fistStartedFromOpen: boolean;
+  fistDragging: boolean;
+  palmCloseEmitted: boolean;
+
+  // Index-poke impulse detector for mid-air double-tap.
+  prevIndexLocalX: number | null;
+  prevIndexLocalY: number | null;
+  prevPalmX: number | null;
+  prevPalmY: number | null;
+  prevPokeTsMs: number | null;
+  pokePhase: 'idle' | 'out';
+  pokePeakDisp: number;
+  pokeStartMs: number;
+  pokeStartLocalX: number;
+  pokeStartLocalY: number;
+  pokeStartPalmX: number;
+  pokeStartPalmY: number;
+
+  // Paired double-tap history.
+  lastTap: TapRecord | null;
+
+  pose: HandPose;
+  poseCharge: number;
 }
 
 function createPerHandState(): PerHandState {
   return {
     pinching: false,
     pinchStrength: 0,
+    pinchStartedMs: null,
+    pinchStartX: 0.5,
+    pinchStartY: 0.5,
+    pinchMaxDrift: 0,
     rawX: 0.5,
     rawY: 0.5,
+    palmX: 0.5,
+    palmY: 0.5,
     lastTsMs: null,
-    snapArmed: false,
-    snapContact: null,
-    snapPrevM2t: null,
-    snapPrevTsMs: null,
+    fingers: {
+      thumb: false,
+      index: 'neutral',
+      middle: 'neutral',
+      ring: 'neutral',
+      pinky: 'neutral',
+    },
+    openPalmSinceMs: null,
+    openPalmArmedMs: null,
+    openPalmEmitted: false,
+    fistSinceMs: null,
+    fistAnchorX: 0.5,
+    fistAnchorY: 0.5,
+    fistStartedFromOpen: false,
+    fistDragging: false,
+    palmCloseEmitted: false,
+    prevIndexLocalX: null,
+    prevIndexLocalY: null,
+    prevPalmX: null,
+    prevPalmY: null,
+    prevPokeTsMs: null,
+    pokePhase: 'idle',
+    pokePeakDisp: 0,
+    pokeStartMs: 0,
+    pokeStartLocalX: 0,
+    pokeStartLocalY: 0,
+    pokeStartPalmX: 0,
+    pokeStartPalmY: 0,
+    lastTap: null,
+    pose: 'idle',
+    poseCharge: 0,
   };
 }
 
 function dist2D(a: HandPoint, b: HandPoint): number {
   return Math.hypot(a.x - b.x, a.y - b.y);
-}
-
-/** Perpendicular distance from point p to the infinite line through a and b. */
-function distPointToLine2D(p: HandPoint, a: HandPoint, b: HandPoint): number {
-  const dx = b.x - a.x;
-  const dy = b.y - a.y;
-  const len = Math.hypot(dx, dy);
-  if (len < 1e-6) return dist2D(p, a);
-  return Math.abs(dy * p.x - dx * p.y + b.x * a.y - b.y * a.x) / len;
 }
 
 function clamp(v: number, min: number, max: number): number {
@@ -170,6 +278,72 @@ function isValidHand(hand: HandPoint[] | undefined): hand is HandPoint[] {
     }
   }
   return true;
+}
+
+function computePalmCenter(hand: HandPoint[]): { x: number; y: number } {
+  const sumX =
+    hand[LM_WRIST].x +
+    hand[LM_INDEX_MCP].x +
+    hand[LM_MIDDLE_MCP].x +
+    hand[LM_RING_MCP].x +
+    hand[LM_PINKY_MCP].x;
+  const sumY =
+    hand[LM_WRIST].y +
+    hand[LM_INDEX_MCP].y +
+    hand[LM_MIDDLE_MCP].y +
+    hand[LM_RING_MCP].y +
+    hand[LM_PINKY_MCP].y;
+  return { x: sumX * 0.2, y: sumY * 0.2 };
+}
+
+function classifyFinger(
+  prev: FingerState,
+  hand: HandPoint[],
+  mcpIdx: number,
+  pipIdx: number,
+  tipIdx: number,
+  name: FingerName,
+): FingerState {
+  const wrist = hand[LM_WRIST];
+  const dTip = dist2D(hand[tipIdx], wrist);
+  const dPip = Math.max(1e-4, dist2D(hand[pipIdx], wrist));
+  const dMcp = Math.max(1e-4, dist2D(hand[mcpIdx], wrist));
+
+  const tipToMcp = dTip / dMcp;
+  const tipToPip = dTip / dPip;
+
+  const isOuter = name === 'ring' || name === 'pinky';
+  const extMin = isOuter ? 1.44 : 1.50;
+  const curlMax = isOuter ? 1.22 : 1.25;
+
+  // Hysteresis deadband keeps relaxed/slightly curved fingers in their prior state or neutral.
+  if (tipToMcp >= extMin && tipToPip >= 1.07) {
+    return 'extended';
+  }
+  if (tipToMcp <= curlMax || tipToPip <= 1.00) {
+    return 'curled';
+  }
+  if (prev === 'extended' && tipToMcp >= extMin - 0.10 && tipToPip >= 1.03) {
+    return 'extended';
+  }
+  if (prev === 'curled' && tipToMcp <= curlMax + 0.08) {
+    return 'curled';
+  }
+  return 'neutral';
+}
+
+function isThumbExtended(prev: boolean, hand: HandPoint[], palmScale: number): boolean {
+  const dPinky = dist2D(hand[LM_THUMB_TIP], hand[LM_PINKY_MCP]) / palmScale;
+  const dIndexMcp = dist2D(hand[LM_THUMB_TIP], hand[LM_INDEX_MCP]) / palmScale;
+  const dMiddleMcp = dist2D(hand[LM_THUMB_TIP], hand[LM_MIDDLE_MCP]) / palmScale;
+
+  if (dPinky >= 0.88 && dIndexMcp >= 0.36 && dMiddleMcp >= 0.56) {
+    return true;
+  }
+  if (dPinky <= 0.76 || dMiddleMcp <= 0.46) {
+    return false;
+  }
+  return prev;
 }
 
 const DEFAULT_HAND_DEPTH_M = 0.55;
@@ -224,56 +398,77 @@ export function estimateHandDepthM(
   return clamp(rawDepth, 0.16, 1.4);
 }
 
-/** Returns MediaPipe's standard 21-landmark hand wireframe bone index pairs. */
+/** Returns MediaPipe's standard 21-landmark hand bone index pairs. */
 export function getHandConnections(): ReadonlyArray<readonly [number, number]> {
   return HAND_CONNECTIONS;
 }
 
 /**
- * Pure, deterministic hand gesture state machine.
- * Normalizes distances by palm scale (wrist 0 -> middle MCP 9) so thresholds stay
- * invariant across camera distances, and smooths the primary cursor with OneEuroScalar.
+ * Pure, deterministic hand gesture state machine calibrated for 12-30 Hz mobile AR and webcam feeds.
+ *
+ * Vocabulary:
+ * - `palm-open`: opening palm outwards (all 5 digits extended + splayed, held >= 180ms) -> expand Orb
+ * - `palm-close`: closing a recently-open palm inwards into a stationary fist -> collapse to Orb
+ * - `double-tap`: two quick pinch-taps OR index-tip poke impulses within 160-680ms -> select widget
+ * - `pinch-start/move/end`: thumb-index pinch with palm-scale hysteresis -> resize selected corner
+ * - `fist-start/move/end`: sustained fist with smoothed palm centroid -> move selected widget
+ * - `two-hand-scale`: dual-hand simultaneous pinch scaling
  */
 export class HandGestureDetector {
   private readonly pinchEnter: number;
   private readonly pinchExit: number;
   private readonly pinchOpenRef: number;
-  private readonly snapContactDist: number;
-  private readonly snapWindowMs: number;
-  private readonly snapCooldownMs: number;
-  private readonly snapMinSepDelta: number;
-  private readonly snapVelocityThreshold: number;
-  private readonly snapMinInwardDrop: number;
-  private readonly snapMinWristDrop: number;
+  private readonly palmOpenHoldMs: number;
+  private readonly openPalmMinSpread: number;
+  private readonly palmCloseWindowMs: number;
+  private readonly palmCloseHoldMs: number;
+  private readonly fistEngageMs: number;
+  private readonly palmCloseMaxDrift: number;
+  private readonly orbCooldownMs: number;
+  private readonly doubleTapMinGapMs: number;
+  private readonly doubleTapMaxGapMs: number;
+  private readonly doubleTapMaxDist: number;
+  private readonly doubleTapCooldownMs: number;
+  private readonly quickPinchMaxMs: number;
   private readonly minPalmScale: number;
 
   private readonly cursorFilterX: OneEuroScalar;
   private readonly cursorFilterY: OneEuroScalar;
+  private readonly fistFilterX: OneEuroScalar;
+  private readonly fistFilterY: OneEuroScalar;
   private readonly handStates = new Map<string, PerHandState>();
 
   private activeCursorKey: string | null = null;
   private lastCursorPinching = false;
-  private lastSnapMs = Number.NEGATIVE_INFINITY;
+  private lastCursorFistDragging = false;
+  private lastOrbMs = Number.NEGATIVE_INFINITY;
+  private lastDoubleTapMs = Number.NEGATIVE_INFINITY;
   private twoHandRefDist: number | null = null;
 
   constructor(opts: HandGestureDetectorOptions = {}) {
-    this.pinchEnter = opts.pinchEnter ?? 0.36;
-    this.pinchExit = opts.pinchExit ?? 0.48;
+    this.pinchEnter = opts.pinchEnter ?? 0.34;
+    this.pinchExit = opts.pinchExit ?? 0.46;
     this.pinchOpenRef = opts.pinchOpenRef ?? 0.95;
-    // Tuned for 12-18 Hz mobile rear WebXR AR camera frames (dt ~55-90ms).
-    this.snapContactDist = opts.snapContactDist ?? 0.48;
-    this.snapWindowMs = opts.snapWindowMs ?? 380;
-    this.snapCooldownMs = opts.snapCooldownMs ?? 650;
-    this.snapMinSepDelta = opts.snapMinSepDelta ?? 0.22;
-    this.snapVelocityThreshold = opts.snapVelocityThreshold ?? 2.0;
-    this.snapMinInwardDrop = opts.snapMinInwardDrop ?? 0.14;
-    this.snapMinWristDrop = opts.snapMinWristDrop ?? 0.08;
+    this.palmOpenHoldMs = opts.palmOpenHoldMs ?? 180;
+    this.openPalmMinSpread = opts.openPalmMinSpread ?? 0.24;
+    this.palmCloseWindowMs = opts.palmCloseWindowMs ?? 1100;
+    this.palmCloseHoldMs = opts.palmCloseHoldMs ?? 170;
+    this.fistEngageMs = opts.fistEngageMs ?? 130;
+    this.palmCloseMaxDrift = opts.palmCloseMaxDrift ?? 0.055;
+    this.orbCooldownMs = opts.orbCooldownMs ?? 850;
+    this.doubleTapMinGapMs = opts.doubleTapMinGapMs ?? 150;
+    this.doubleTapMaxGapMs = opts.doubleTapMaxGapMs ?? 680;
+    this.doubleTapMaxDist = opts.doubleTapMaxDist ?? 0.14;
+    this.doubleTapCooldownMs = opts.doubleTapCooldownMs ?? 600;
+    this.quickPinchMaxMs = opts.quickPinchMaxMs ?? 380;
     this.minPalmScale = opts.minPalmScale ?? 0.02;
 
     const minCutoff = opts.cursorMinCutoff ?? 2.1;
     const beta = opts.cursorBeta ?? 0.24;
     this.cursorFilterX = new OneEuroScalar(minCutoff, beta, 1.0);
     this.cursorFilterY = new OneEuroScalar(minCutoff, beta, 1.0);
+    this.fistFilterX = new OneEuroScalar(1.6, 0.28, 1.0);
+    this.fistFilterY = new OneEuroScalar(1.6, 0.28, 1.0);
   }
 
   /** Reset all gesture histories, smoothing filters, and cooldowns. */
@@ -281,28 +476,35 @@ export class HandGestureDetector {
     this.handStates.clear();
     this.cursorFilterX.reset();
     this.cursorFilterY.reset();
+    this.fistFilterX.reset();
+    this.fistFilterY.reset();
     this.activeCursorKey = null;
     this.lastCursorPinching = false;
-    this.lastSnapMs = Number.NEGATIVE_INFINITY;
+    this.lastCursorFistDragging = false;
+    this.lastOrbMs = Number.NEGATIVE_INFINITY;
+    this.lastDoubleTapMs = Number.NEGATIVE_INFINITY;
     this.twoHandRefDist = null;
   }
 
   /**
    * Process one frame of hand landmarks at timestamp `tsMs` (milliseconds).
-   * Optionally supply projection metadata to populate `cursor.depthM`.
+   * Pass optional `projInfo` for metric depth and `ctx` to coordinate fist-move vs palm-close.
    */
   update(
     landmarks: HandPoint[][],
     handedness: string[],
     tsMs: number,
     projInfo?: HandProjectionInfo,
+    ctx: HandGestureContext = {},
   ): HandFrameState {
     const events: HandGestureEvent[] = [];
     const safeTsMs = Number.isFinite(tsMs) ? tsMs : 0;
-    let snapArmed = false;
-    let snapCharge = 0;
+    const poses: HandPose[] = new Array(landmarks.length).fill('idle');
 
-    // Collect valid hands and build stable tracking keys (avoid cross-talk when MediaPipe swaps order).
+    const orbMode = Boolean(ctx.orbMode);
+    const widgetSelected = Boolean(ctx.widgetSelected);
+    const allowPalmClose = ctx.allowPalmClose ?? true;
+
     const validIndices: number[] = [];
     for (let i = 0; i < landmarks.length; i++) {
       if (isValidHand(landmarks[i])) {
@@ -313,7 +515,6 @@ export class HandGestureDetector {
     const keys = this.assignHandKeys(validIndices, handedness);
     const seenKeys = new Set<string>(keys);
 
-    // Prune hands no longer visible so re-entering hands start clean.
     for (const existingKey of Array.from(this.handStates.keys())) {
       if (!seenKeys.has(existingKey)) {
         this.handStates.delete(existingKey);
@@ -321,12 +522,15 @@ export class HandGestureDetector {
     }
 
     const processed: Array<{
+      slotIdx: number;
       key: string;
       handedness: string;
       hand: HandPoint[];
       state: PerHandState;
       pinchEntered: boolean;
       pinchExited: boolean;
+      fistEntered: boolean;
+      fistExited: boolean;
     }> = [];
 
     for (let v = 0; v < validIndices.length; v++) {
@@ -346,131 +550,320 @@ export class HandGestureDetector {
         this.handStates.set(key, st);
       }
 
-      // Reset temporal state if timestamp regressed (e.g., stream restart or video seek).
+      // Reset temporal state if timestamp regressed (stream restart / video seek).
       if (st.lastTsMs !== null && safeTsMs < st.lastTsMs) {
-        st.snapArmed = false;
-        st.snapContact = null;
-        st.snapPrevM2t = null;
-        st.snapPrevTsMs = null;
-        this.lastSnapMs = Number.NEGATIVE_INFINITY;
+        st.openPalmSinceMs = null;
+        st.openPalmArmedMs = null;
+        st.openPalmEmitted = false;
+        st.fistSinceMs = null;
+        st.fistDragging = false;
+        st.palmCloseEmitted = false;
+        st.pinchStartedMs = null;
+        st.lastTap = null;
+        st.pokePhase = 'idle';
+        st.prevPokeTsMs = null;
+        this.lastOrbMs = Number.NEGATIVE_INFINITY;
+        this.lastDoubleTapMs = Number.NEGATIVE_INFINITY;
         this.cursorFilterX.reset();
         this.cursorFilterY.reset();
+        this.fistFilterX.reset();
+        this.fistFilterY.reset();
       }
       st.lastTsMs = safeTsMs;
 
       const thumbTip = hand[LM_THUMB_TIP];
       const indexTip = hand[LM_INDEX_TIP];
-      const middleTip = hand[LM_MIDDLE_TIP];
-      const wrist = hand[LM_WRIST];
-      const thumbCmc = hand[LM_THUMB_CMC];
-      const ringMcp = hand[LM_RING_MCP];
+      const palmCenter = computePalmCenter(hand);
+      st.palmX = palmCenter.x;
+      st.palmY = palmCenter.y;
 
-      // 1) Thumb-index pinch with palm-scale normalization and hysteresis.
+      // 1) Scale-invariant finger extension classification with hysteresis.
+      const prevFingers = st.fingers;
+      const indexState = classifyFinger(prevFingers.index, hand, LM_INDEX_MCP, LM_INDEX_PIP, LM_INDEX_TIP, 'index');
+      const middleState = classifyFinger(prevFingers.middle, hand, LM_MIDDLE_MCP, LM_MIDDLE_PIP, LM_MIDDLE_TIP, 'middle');
+      const ringState = classifyFinger(prevFingers.ring, hand, LM_RING_MCP, LM_RING_PIP, LM_RING_TIP, 'ring');
+      const pinkyState = classifyFinger(prevFingers.pinky, hand, LM_PINKY_MCP, LM_PINKY_PIP, LM_PINKY_TIP, 'pinky');
+      const thumbExt = isThumbExtended(prevFingers.thumb, hand, palmScale);
+      st.fingers = {
+        thumb: thumbExt,
+        index: indexState,
+        middle: middleState,
+        ring: ringState,
+        pinky: pinkyState,
+      };
+
+      const avgSpread =
+        (dist2D(hand[LM_INDEX_TIP], hand[LM_MIDDLE_TIP]) +
+          dist2D(hand[LM_MIDDLE_TIP], hand[LM_RING_TIP]) +
+          dist2D(hand[LM_RING_TIP], hand[LM_PINKY_TIP])) /
+        (3 * palmScale);
+
+      // 2) Thumb-index pinch with palm-scale hysteresis.
       const pinchRatio = dist2D(thumbTip, indexTip) / palmScale;
       const denom = Math.max(0.01, this.pinchOpenRef - this.pinchEnter);
       st.pinchStrength = clamp((this.pinchOpenRef - pinchRatio) / denom, 0, 1);
       st.rawX = (thumbTip.x + indexTip.x) * 0.5;
       st.rawY = (thumbTip.y + indexTip.y) * 0.5;
 
+      const allFourCurled =
+        indexState === 'curled' &&
+        middleState === 'curled' &&
+        ringState === 'curled' &&
+        pinkyState === 'curled';
+
       const wasPinching = st.pinching;
-      if (!wasPinching && pinchRatio < this.pinchEnter) {
+      // Suppress false pinches inside a tightly closed fist (thumb naturally nears index knuckle/tip).
+      if (!wasPinching && !allFourCurled && pinchRatio < this.pinchEnter) {
         st.pinching = true;
-      } else if (wasPinching && pinchRatio > this.pinchExit) {
+      } else if (wasPinching && (pinchRatio > this.pinchExit || allFourCurled)) {
         st.pinching = false;
       }
 
       const pinchEntered = !wasPinching && st.pinching;
       const pinchExited = wasPinching && !st.pinching;
 
-      // 2) Finger snap detection (middle tip contacts thumb tip, then rapidly snaps inward).
-      const m2t = dist2D(middleTip, thumbTip) / palmScale;
-      const m2w = dist2D(middleTip, wrist) / palmScale;
-      const m2cmc = dist2D(middleTip, thumbCmc) / palmScale;
-      const m2r = dist2D(middleTip, ringMcp) / palmScale;
-      const m2axis = distPointToLine2D(middleTip, thumbTip, indexTip) / palmScale;
-
-      if (m2t < this.snapContactDist) {
-        st.snapArmed = true;
-        st.snapContact = { tsMs: safeTsMs, m2t, m2w, m2cmc, m2r, m2axis };
-        st.snapPrevM2t = m2t;
-        st.snapPrevTsMs = safeTsMs;
-        snapArmed = true;
-        const charge = clamp((this.snapContactDist - m2t) / Math.max(0.05, this.snapContactDist - 0.12), 0.35, 1);
-        if (charge > snapCharge) snapCharge = charge;
-      } else if (st.snapArmed && st.snapContact) {
-        const elapsedMs = safeTsMs - st.snapContact.tsMs;
-        if (elapsedMs > this.snapWindowMs) {
-          st.snapArmed = false;
-          st.snapContact = null;
-          st.snapPrevM2t = null;
-          st.snapPrevTsMs = null;
-        } else if (elapsedMs > 0) {
-          const dtTotalSec = elapsedMs / 1000;
-          const sepDelta = m2t - st.snapContact.m2t;
-          const avgSepVel = sepDelta / dtTotalSec;
-
-          let instSepVel = 0;
-          if (st.snapPrevM2t !== null && st.snapPrevTsMs !== null && safeTsMs > st.snapPrevTsMs) {
-            instSepVel = (m2t - st.snapPrevM2t) / ((safeTsMs - st.snapPrevTsMs) / 1000);
-          }
-          const sepVel = Math.max(avgSepVel, instSepVel);
-
-          const wristDrop = st.snapContact.m2w - m2w;
-          const cmcDrop = st.snapContact.m2cmc - m2cmc;
-          const ringDrop = st.snapContact.m2r - m2r;
-          const inwardDrop = Math.max(wristDrop, cmcDrop, ringDrop);
-          const axisDeparture = m2axis - st.snapContact.m2axis;
-
-          const cooldownOk = safeTsMs - this.lastSnapMs >= this.snapCooldownMs;
-          const isSnapMotion =
-            sepDelta >= this.snapMinSepDelta &&
-            sepVel >= this.snapVelocityThreshold &&
-            inwardDrop >= this.snapMinInwardDrop &&
-            wristDrop >= this.snapMinWristDrop &&
-            axisDeparture >= -0.05;
-
-          if (cooldownOk && isSnapMotion) {
-            this.lastSnapMs = safeTsMs;
-            st.snapArmed = false;
-            st.snapContact = null;
-            st.snapPrevM2t = null;
-            st.snapPrevTsMs = null;
-            events.push({
-              type: 'snap',
-              x: (thumbTip.x + hand[LM_MIDDLE_MCP].x) * 0.5,
-              y: (thumbTip.y + hand[LM_MIDDLE_MCP].y) * 0.5,
-            });
-          } else {
-            st.snapPrevM2t = m2t;
-            st.snapPrevTsMs = safeTsMs;
-            snapArmed = true;
-            const decay = clamp(1 - elapsedMs / this.snapWindowMs, 0.15, 0.9);
-            if (decay > snapCharge) snapCharge = decay;
-          }
-        } else {
-          snapArmed = true;
-          if (0.5 > snapCharge) snapCharge = 0.5;
+      // Track quick pinch-tap candidate (short duration + minimal drift).
+      if (pinchEntered) {
+        st.pinchStartedMs = safeTsMs;
+        st.pinchStartX = st.rawX;
+        st.pinchStartY = st.rawY;
+        st.pinchMaxDrift = 0;
+      } else if (st.pinching) {
+        const drift = Math.hypot(st.rawX - st.pinchStartX, st.rawY - st.pinchStartY);
+        if (drift > st.pinchMaxDrift) st.pinchMaxDrift = drift;
+      } else if (pinchExited && st.pinchStartedMs !== null) {
+        const durMs = safeTsMs - st.pinchStartedMs;
+        if (durMs >= 20 && durMs <= this.quickPinchMaxMs && st.pinchMaxDrift <= 0.065) {
+          this.registerTap(st, safeTsMs, st.rawX, st.rawY, 'pinch', events);
         }
+        st.pinchStartedMs = null;
+        st.pinchMaxDrift = 0;
       }
 
-      processed.push({ key, handedness: label, hand, state: st, pinchEntered, pinchExited });
+      // 3) Open-palm pose (all 5 digits extended + splayed, not pinching).
+      const isRawOpenPalm =
+        !st.pinching &&
+        thumbExt &&
+        indexState === 'extended' &&
+        middleState === 'extended' &&
+        ringState === 'extended' &&
+        pinkyState === 'extended' &&
+        avgSpread >= this.openPalmMinSpread;
+
+      if (isRawOpenPalm) {
+        if (st.openPalmSinceMs === null) {
+          st.openPalmSinceMs = safeTsMs;
+          st.openPalmEmitted = false;
+        }
+        const heldMs = safeTsMs - st.openPalmSinceMs;
+        // Arm closing-palm quickly (~100ms) so brisk open->close feels effortless.
+        if (heldMs >= 90) {
+          st.openPalmArmedMs = safeTsMs;
+        }
+        if (heldMs >= this.palmOpenHoldMs) {
+          st.lastTap = null;
+          st.pokePhase = 'idle';
+          if (
+            ctx.orbMode !== false &&
+            !st.openPalmEmitted &&
+            safeTsMs - this.lastOrbMs >= this.orbCooldownMs
+          ) {
+            st.openPalmEmitted = true;
+            this.lastOrbMs = safeTsMs;
+            events.push({ type: 'palm-open', x: palmCenter.x, y: palmCenter.y });
+          }
+        }
+      } else {
+        st.openPalmSinceMs = null;
+        st.openPalmEmitted = false;
+      }
+
+      // 4) Fist & closing-palm inward state machine.
+      const isRawFist = allFourCurled && !isRawOpenPalm && !st.pinching;
+      let fistEntered = false;
+      let fistExited = false;
+
+      if (isRawFist) {
+        const hadRecentOpen =
+          st.openPalmArmedMs !== null && safeTsMs - st.openPalmArmedMs <= this.palmCloseWindowMs;
+
+        if (st.fistSinceMs === null) {
+          st.fistSinceMs = safeTsMs;
+          st.fistAnchorX = palmCenter.x;
+          st.fistAnchorY = palmCenter.y;
+          st.fistStartedFromOpen = hadRecentOpen;
+          st.palmCloseEmitted = false;
+          st.fistDragging = false;
+          st.lastTap = null;
+          st.pokePhase = 'idle';
+        }
+
+        const heldMs = safeTsMs - st.fistSinceMs;
+        const drift = Math.hypot(palmCenter.x - st.fistAnchorX, palmCenter.y - st.fistAnchorY);
+        const canDragSelected = !orbMode && widgetSelected;
+
+        // Disambiguate closing palm (collapse Orb) vs fist-drag (move selected widget):
+        // - If dragging a selected widget and hand is near it (`!allowPalmClose`) or moved past drift,
+        //   lock into fist-drag and suppress palm-close completely.
+        // - If we saw an open palm recently AND the fist stays stationary AND palm-close is allowed,
+        //   emit `palm-close` to collapse the table into the floating Orb!
+        const wantsPalmClose =
+          !orbMode &&
+          !st.fistDragging &&
+          !st.palmCloseEmitted &&
+          st.fistStartedFromOpen &&
+          allowPalmClose &&
+          drift <= this.palmCloseMaxDrift &&
+          safeTsMs - this.lastOrbMs >= this.orbCooldownMs;
+
+        if (wantsPalmClose) {
+          const closeWaitMs = widgetSelected ? this.palmCloseHoldMs + 50 : this.palmCloseHoldMs;
+          if (heldMs >= closeWaitMs) {
+            st.palmCloseEmitted = true;
+            st.openPalmArmedMs = null;
+            this.lastOrbMs = safeTsMs;
+            events.push({ type: 'palm-close', x: palmCenter.x, y: palmCenter.y });
+          }
+        } else if (
+          canDragSelected &&
+          !st.palmCloseEmitted &&
+          !st.fistDragging &&
+          heldMs >= this.fistEngageMs &&
+          (!st.fistStartedFromOpen || !allowPalmClose || drift > this.palmCloseMaxDrift)
+        ) {
+          st.fistDragging = true;
+          fistEntered = true;
+        }
+      } else {
+        if (st.fistDragging) {
+          fistExited = true;
+        }
+        st.fistSinceMs = null;
+        st.fistDragging = false;
+        st.fistStartedFromOpen = false;
+        st.palmCloseEmitted = false;
+      }
+
+      // 5) Index-finger mid-air poke detector (for double-tapping a widget without pinching).
+      const isPointing =
+        !st.pinching &&
+        !isRawFist &&
+        !isRawOpenPalm &&
+        indexState === 'extended' &&
+        (middleState !== 'extended' || ringState !== 'extended' || pinkyState !== 'extended');
+
+      const localIdxX = (indexTip.x - hand[LM_WRIST].x) / palmScale;
+      const localIdxY = (indexTip.y - hand[LM_WRIST].y) / palmScale;
+      if (isPointing && st.prevPokeTsMs !== null && safeTsMs > st.prevPokeTsMs) {
+        const dtSec = Math.min(0.15, (safeTsMs - st.prevPokeTsMs) / 1000);
+        const palmStep = Math.hypot(
+          palmCenter.x - (st.prevPalmX ?? palmCenter.x),
+          palmCenter.y - (st.prevPalmY ?? palmCenter.y),
+        );
+        const palmSpeed = palmStep / dtSec;
+
+        if (palmSpeed > 1.2) {
+          // Whole hand is waving/translating rapidly -> cancel poke candidate.
+          st.pokePhase = 'idle';
+        } else if (st.pokePhase === 'idle') {
+          const idxSpeed =
+            Math.hypot(
+              localIdxX - (st.prevIndexLocalX ?? localIdxX),
+              localIdxY - (st.prevIndexLocalY ?? localIdxY),
+            ) / dtSec;
+          if (idxSpeed >= 1.25) {
+            st.pokePhase = 'out';
+            st.pokeStartMs = safeTsMs;
+            st.pokeStartLocalX = st.prevIndexLocalX ?? localIdxX;
+            st.pokeStartLocalY = st.prevIndexLocalY ?? localIdxY;
+            st.pokePeakDisp = Math.hypot(localIdxX - st.pokeStartLocalX, localIdxY - st.pokeStartLocalY);
+            st.pokeStartPalmX = palmCenter.x;
+            st.pokeStartPalmY = palmCenter.y;
+          }
+        } else {
+          const disp = Math.hypot(localIdxX - st.pokeStartLocalX, localIdxY - st.pokeStartLocalY);
+          const palmDrift = Math.hypot(palmCenter.x - st.pokeStartPalmX, palmCenter.y - st.pokeStartPalmY);
+          const elapsedMs = safeTsMs - st.pokeStartMs;
+          if (disp > st.pokePeakDisp) st.pokePeakDisp = disp;
+
+          if (elapsedMs > 380 || palmDrift > 0.065) {
+            st.pokePhase = 'idle';
+          } else if (st.pokePeakDisp >= 0.14 && disp <= st.pokePeakDisp * 0.55) {
+            // Sharp poke out & rebound -> register one tap at index tip.
+            this.registerTap(st, safeTsMs, indexTip.x, indexTip.y, 'poke', events);
+            st.pokePhase = 'idle';
+          }
+        }
+      } else if (!isPointing) {
+        st.pokePhase = 'idle';
+      }
+
+      st.prevIndexLocalX = localIdxX;
+      st.prevIndexLocalY = localIdxY;
+      st.prevPalmX = palmCenter.x;
+      st.prevPalmY = palmCenter.y;
+      st.prevPokeTsMs = safeTsMs;
+
+      // 6) Assign active pose & highlight charge for the translucent glove overlay.
+      if (st.pinching) {
+        st.pose = 'pinch';
+        st.poseCharge = Math.max(0.45, st.pinchStrength);
+      } else if (isRawFist) {
+        st.pose = 'fist';
+        if (st.fistDragging) {
+          st.poseCharge = 1.0;
+        } else if (st.fistSinceMs !== null) {
+          st.poseCharge = clamp((safeTsMs - st.fistSinceMs) / Math.max(1, this.palmCloseHoldMs), 0.25, 1.0);
+        } else {
+          st.poseCharge = 0.4;
+        }
+      } else if (isRawOpenPalm) {
+        st.pose = 'open-palm';
+        st.poseCharge =
+          st.openPalmSinceMs !== null
+            ? clamp((safeTsMs - st.openPalmSinceMs) / Math.max(1, this.palmOpenHoldMs), 0.25, 1.0)
+            : 0.4;
+      } else if (isPointing) {
+        st.pose = 'point';
+        st.poseCharge = 0.55;
+      } else {
+        st.pose = 'idle';
+        st.poseCharge = st.pinchStrength > 0.32 ? st.pinchStrength * 0.5 : 0;
+      }
+      poses[idx] = st.pose;
+
+      processed.push({
+        slotIdx: idx,
+        key,
+        handedness: label,
+        hand,
+        state: st,
+        pinchEntered,
+        pinchExited,
+        fistEntered,
+        fistExited,
+      });
     }
 
-    // 3) Choose primary cursor hand (prefer active pinch, then previous primary, then Right, then first).
+    // 7) Choose primary cursor hand (prefer active pinch or fist drag, then previous primary, then Right, then first).
     const primary = this.selectPrimaryHand(processed);
     let cursor: HandCursorState | null = null;
+    let primaryPose: HandPose = 'idle';
+    let primaryCharge = 0;
+    let fistCentroid: { x: number; y: number } | null = null;
 
     if (primary) {
       if (this.activeCursorKey !== primary.key) {
         if (this.activeCursorKey !== null && this.lastCursorPinching) {
-          events.push({
-            type: 'pinch-end',
-            x: primary.state.rawX,
-            y: primary.state.rawY,
-          });
+          events.push({ type: 'pinch-end', x: primary.state.rawX, y: primary.state.rawY });
+        }
+        if (this.activeCursorKey !== null && this.lastCursorFistDragging) {
+          events.push({ type: 'fist-end', x: primary.state.palmX, y: primary.state.palmY });
         }
         this.cursorFilterX.reset();
         this.cursorFilterY.reset();
+        this.fistFilterX.reset();
+        this.fistFilterY.reset();
         this.activeCursorKey = primary.key;
       }
 
@@ -493,6 +886,19 @@ export class HandGestureDetector {
         );
       }
 
+      primaryPose = primary.state.pose;
+      primaryCharge = primary.state.poseCharge;
+
+      if (primary.state.pose === 'fist') {
+        fistCentroid = {
+          x: this.fistFilterX.filter(primary.state.palmX, tsSec),
+          y: this.fistFilterY.filter(primary.state.palmY, tsSec),
+        };
+      } else {
+        this.fistFilterX.reset();
+        this.fistFilterY.reset();
+      }
+
       if (primary.pinchEntered) {
         events.push({ type: 'pinch-start', x: fx, y: fy });
       } else if (primary.state.pinching) {
@@ -501,14 +907,28 @@ export class HandGestureDetector {
         events.push({ type: 'pinch-end', x: fx, y: fy });
       }
       this.lastCursorPinching = primary.state.pinching;
+
+      if (primary.fistEntered) {
+        const fc = fistCentroid ?? { x: primary.state.palmX, y: primary.state.palmY };
+        events.push({ type: 'fist-start', x: fc.x, y: fc.y });
+      } else if (primary.state.fistDragging) {
+        const fc = fistCentroid ?? { x: primary.state.palmX, y: primary.state.palmY };
+        events.push({ type: 'fist-move', x: fc.x, y: fc.y });
+      } else if (primary.fistExited) {
+        events.push({ type: 'fist-end', x: primary.state.palmX, y: primary.state.palmY });
+      }
+      this.lastCursorFistDragging = primary.state.fistDragging;
     } else {
       this.activeCursorKey = null;
       this.lastCursorPinching = false;
+      this.lastCursorFistDragging = false;
       this.cursorFilterX.reset();
       this.cursorFilterY.reset();
+      this.fistFilterX.reset();
+      this.fistFilterY.reset();
     }
 
-    // 4) Two-hand simultaneous pinch scale.
+    // 8) Two-hand simultaneous pinch scale.
     const pinchingHands = processed.filter((p) => p.state.pinching);
     if (pinchingHands.length >= 2) {
       const a = pinchingHands[0].state;
@@ -517,6 +937,8 @@ export class HandGestureDetector {
       if (this.twoHandRefDist === null) {
         this.twoHandRefDist = curDist;
       }
+      a.lastTap = null;
+      b.lastTap = null;
       events.push({
         type: 'two-hand-scale',
         x: (a.rawX + b.rawX) * 0.5,
@@ -532,9 +954,45 @@ export class HandGestureDetector {
       handedness,
       cursor,
       events,
-      snapArmed,
-      snapCharge,
+      pose: primaryPose,
+      poses,
+      poseCharge: primaryCharge,
+      fistCentroid,
     };
+  }
+
+  private registerTap(
+    st: PerHandState,
+    tsMs: number,
+    x: number,
+    y: number,
+    kind: 'pinch' | 'poke',
+    events: HandGestureEvent[],
+  ): void {
+    const prev = st.lastTap;
+    if (prev && prev.kind === kind) {
+      const gapMs = tsMs - prev.tsMs;
+      const tapDist = Math.hypot(x - prev.x, y - prev.y);
+      const palmDist = Math.hypot(st.palmX - prev.palmX, st.palmY - prev.palmY);
+      const cooldownOk = tsMs - this.lastDoubleTapMs >= this.doubleTapCooldownMs;
+      if (
+        cooldownOk &&
+        gapMs >= this.doubleTapMinGapMs &&
+        gapMs <= this.doubleTapMaxGapMs &&
+        tapDist <= this.doubleTapMaxDist &&
+        palmDist <= 0.085
+      ) {
+        this.lastDoubleTapMs = tsMs;
+        st.lastTap = null;
+        events.push({
+          type: 'double-tap',
+          x: (prev.x + x) * 0.5,
+          y: (prev.y + y) * 0.5,
+        });
+        return;
+      }
+    }
+    st.lastTap = { tsMs, x, y, palmX: st.palmX, palmY: st.palmY, kind };
   }
 
   private assignHandKeys(validIndices: number[], handedness: string[]): string[] {
@@ -557,25 +1015,28 @@ export class HandGestureDetector {
 
   private selectPrimaryHand(
     hands: Array<{
+      slotIdx: number;
       key: string;
       handedness: string;
       hand: HandPoint[];
       state: PerHandState;
       pinchEntered: boolean;
       pinchExited: boolean;
+      fistEntered: boolean;
+      fistExited: boolean;
     }>,
   ) {
     if (hands.length === 0) return null;
 
     if (this.activeCursorKey) {
       const current = hands.find((h) => h.key === this.activeCursorKey);
-      if (current && (current.state.pinching || current.pinchExited)) {
+      if (current && (current.state.pinching || current.pinchExited || current.state.fistDragging || current.fistExited)) {
         return current;
       }
     }
 
-    const pinching = hands.find((h) => h.state.pinching);
-    if (pinching) return pinching;
+    const activeDrag = hands.find((h) => h.state.fistDragging || h.state.pinching);
+    if (activeDrag) return activeDrag;
 
     if (this.activeCursorKey) {
       const current = hands.find((h) => h.key === this.activeCursorKey);

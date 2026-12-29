@@ -112,13 +112,12 @@ function createHandRimMaterial(style: StyleConfig): THREE.ShaderMaterial {
         vec3 n = normalize(vNormalView);
         vec3 v = normalize(vViewPos);
         float ndotv = clamp(abs(dot(n, v)), 0.0, 1.0);
-        float fresnel = pow(max(0.0001, 1.0 - ndotv), 2.35);
-        float scan = 0.88 + 0.12 * sin(vWorldPos.y * 85.0 - uTime * 3.2);
+        float fresnel = pow(max(0.0001, 1.0 - ndotv), 3.4);
 
-        vec3 col = mix(uPrimaryColor, uSecondaryColor, clamp(fresnel * 0.72, 0.0, 1.0));
-        col *= (0.55 + fresnel * 1.15) * scan * uGlow;
+        vec3 col = mix(uPrimaryColor, uSecondaryColor, clamp(fresnel * 0.35, 0.0, 1.0));
+        col *= (0.35 + fresnel * 0.65) * uGlow * 0.62;
 
-        float alpha = clamp((0.035 + fresnel * 0.56) * scan, 0.0, 0.68);
+        float alpha = clamp(0.006 + fresnel * 0.18, 0.0, 0.2);
         gl_FragColor = vec4(col, alpha);
       }
     `,

@@ -13,8 +13,10 @@ import { ORB_CENTER_Y, ORB_WIDGET_ID, OrbCore } from './widgets/orbCore';
 import { RadarGridWidget } from './widgets/radarGridWidget';
 import { TelemetryWidget } from './widgets/telemetryWidget';
 import type { WidgetInstance } from './widgets/widgetTypes';
+import { YUI_COMPANION_ID, YuiCompanion } from './widgets/yuiCompanion';
+import type { LoadedYuiAsset } from './yuiAssetLoader';
 
-export { ORB_WIDGET_ID };
+export { ORB_WIDGET_ID, YUI_COMPANION_ID };
 
 const TETHER_CURVE_SEGS = 8;
 const SWIRL_TOTAL_RAD = 2.45;
@@ -106,6 +108,7 @@ interface WidgetSlot {
   handlesGroup: THREE.Group;
   handleDisposables: Array<{ dispose: () => void }>;
   handleMat: THREE.MeshBasicMaterial;
+  handleGlowMat: THREE.MeshBasicMaterial;
   openPos: THREE.Vector3;
   openRotY: number;
   openScale: number;
@@ -126,69 +129,101 @@ function buildCornerHandles(
   widgetId: string,
   type: HologramWidget['type'],
   style: StyleConfig,
-): { group: THREE.Group; mat: THREE.MeshBasicMaterial; disposables: Array<{ dispose: () => void }> } {
+): {
+  group: THREE.Group;
+  mat: THREE.MeshBasicMaterial;
+  glowMat: THREE.MeshBasicMaterial;
+  disposables: Array<{ dispose: () => void }>;
+} {
   const group = new THREE.Group();
   group.visible = false;
   if (type === 'radar-grid') {
+    const empty = new THREE.MeshBasicMaterial({ visible: false });
     return {
       group,
-      mat: new THREE.MeshBasicMaterial({ visible: false }),
-      disposables: [],
+      mat: empty,
+      glowMat: empty,
+      disposables: [empty],
     };
   }
 
   const [hx, hy] = getHandleExtents(type);
+  const pad = 0.006;
+  const cxAbs = hx + pad;
+  const cyAbs = hy + pad;
+  const armLen = 0.022;
+  const armThick = 0.0024;
   const disposables: Array<{ dispose: () => void }> = [];
 
-  const dotGeo = new THREE.SphereGeometry(0.01, 10, 8);
+  // Subtle frosted-glass L-bracket arms that blend seamlessly with the glass widget chrome.
+  const hArmGeo = new THREE.PlaneGeometry(armLen, armThick);
+  const vArmGeo = new THREE.PlaneGeometry(armThick, armLen);
   const mat = new THREE.MeshBasicMaterial({
-    color: style.secondaryHex,
+    color: style.primaryHex,
     transparent: true,
-    opacity: 0.96,
-    depthTest: true,
-  });
-  const ringGeo = new THREE.RingGeometry(0.013, 0.0175, 16);
-  const ringMat = new THREE.MeshBasicMaterial({
-    color: 0xffffff,
-    transparent: true,
-    opacity: 0.85,
+    opacity: 0.48,
     side: THREE.DoubleSide,
+    depthWrite: false,
     depthTest: true,
   });
-  // Generous invisible touch hit sphere so thumbs on mobile grab corners reliably.
-  const hitGeo = new THREE.SphereGeometry(0.044, 8, 6);
+  const glowHGeo = new THREE.PlaneGeometry(armLen + 0.004, armThick * 2.4);
+  const glowVGeo = new THREE.PlaneGeometry(armThick * 2.4, armLen + 0.004);
+  const glowMat = new THREE.MeshBasicMaterial({
+    color: style.accentHex,
+    transparent: true,
+    opacity: 0.14,
+    blending: THREE.AdditiveBlending,
+    side: THREE.DoubleSide,
+    depthWrite: false,
+    depthTest: true,
+  });
+  // Generous invisible touch/hand hit sphere so corner grabs remain forgiving.
+  const hitGeo = new THREE.SphereGeometry(0.048, 8, 6);
   const hitMat = new THREE.MeshBasicMaterial({
     transparent: true,
     opacity: 0.0,
     depthWrite: false,
   });
 
-  disposables.push(dotGeo, mat, ringGeo, ringMat, hitGeo, hitMat);
+  disposables.push(hArmGeo, vArmGeo, mat, glowHGeo, glowVGeo, glowMat, hitGeo, hitMat);
 
   const corners: Array<[number, number]> = [
-    [-hx, -hy],
-    [hx, -hy],
-    [hx, hy],
-    [-hx, hy],
+    [-1, -1],
+    [1, -1],
+    [1, 1],
+    [-1, 1],
   ];
-  for (const [cx, cy] of corners) {
+  for (const [sx, sy] of corners) {
     const corner = new THREE.Group();
-    corner.position.set(cx, cy, 0.008);
+    corner.position.set(sx * cxAbs, sy * cyAbs, 0.007);
 
-    const vis = new THREE.Mesh(dotGeo, mat);
-    vis.renderOrder = 10;
-    const halo = new THREE.Mesh(ringGeo, ringMat);
-    halo.renderOrder = 9;
+    // Arms point inward from each outer corner to frame the card delicately.
+    const hArm = new THREE.Mesh(hArmGeo, mat);
+    hArm.position.set(-sx * (armLen * 0.5 - armThick * 0.5), 0, 0);
+    hArm.renderOrder = 10;
+
+    const vArm = new THREE.Mesh(vArmGeo, mat);
+    vArm.position.set(0, -sy * (armLen * 0.5 - armThick * 0.5), 0);
+    vArm.renderOrder = 10;
+
+    const glowH = new THREE.Mesh(glowHGeo, glowMat);
+    glowH.position.set(-sx * (armLen * 0.5 - armThick * 0.5), 0, -0.001);
+    glowH.renderOrder = 9;
+
+    const glowV = new THREE.Mesh(glowVGeo, glowMat);
+    glowV.position.set(0, -sy * (armLen * 0.5 - armThick * 0.5), -0.001);
+    glowV.renderOrder = 9;
+
     const hit = new THREE.Mesh(hitGeo, hitMat);
     hit.userData.widgetId = widgetId;
     hit.userData.resizeHandle = true;
     hit.renderOrder = 11;
 
-    corner.add(vis, halo, hit);
+    corner.add(glowH, glowV, hArm, vArm, hit);
     group.add(corner);
   }
 
-  return { group, mat, disposables };
+  return { group, mat, glowMat, disposables };
 }
 
 export class HoloScene {
@@ -202,6 +237,7 @@ export class HoloScene {
   private tetherGeo: THREE.BufferGeometry;
   private tetherPts: Float32Array = new Float32Array(0);
   private orbCore: OrbCore;
+  private yui: YuiCompanion;
   private handOccluder: Hand3DOccluder;
   private lastElapsedSec = 0;
 
@@ -223,10 +259,11 @@ export class HoloScene {
   private tmpCamWorld = new THREE.Vector3();
   private tmpOrbCenter = new THREE.Vector3();
 
-  private currentStyle: StyleConfig = STYLE_PRESETS['bpad-glass'];
+  private currentStyle: StyleConfig = STYLE_PRESETS.sao;
   private ultraBloomBoost = false;
   private powered = true;
   private orbMode = false;
+  private yuiEnabled = true;
   private orbInitialized = false;
   private orbVisibility = 0.0;
   private orbTransitionElapsed = 10.0;
@@ -237,6 +274,7 @@ export class HoloScene {
   private flickFlash = 0.0;
   private batteryPct: number | null = null;
   private selectedId: string | null = null;
+  private activeHandleWidgetId: string | null = null;
 
   // Adaptive quality governor state.
   private fpsWindow: number[] = [];
@@ -267,6 +305,9 @@ export class HoloScene {
 
     this.orbCore = new OrbCore(this.currentStyle);
     this.tableRoot.add(this.orbCore.group);
+
+    this.yui = new YuiCompanion(this.currentStyle);
+    this.tableRoot.add(this.yui.group);
 
     this.tetherGeo = new THREE.BufferGeometry();
     this.tetherMat = new THREE.LineBasicMaterial({
@@ -356,6 +397,35 @@ export class HoloScene {
     this.flickFlash = 0.75;
   }
 
+  setCornerHandleActive(widgetId: string | null): void {
+    this.activeHandleWidgetId = widgetId;
+    const effStyle = this.getEffectiveStyle();
+    for (const [id, entry] of this.slots) {
+      if (entry.widgetType === 'radar-grid') continue;
+      const isHot = id === widgetId;
+      entry.handleMat.color.set(isHot ? effStyle.accentHex : effStyle.primaryHex);
+      entry.handleMat.opacity = isHot ? 0.92 : 0.48;
+      entry.handleGlowMat.color.set(isHot ? effStyle.accentHex : effStyle.primaryHex);
+      entry.handleGlowMat.opacity = isHot ? 0.34 : 0.14;
+    }
+  }
+
+  triggerYuiTwirl(): void {
+    this.yui.triggerTwirl();
+  }
+
+  setYuiModel(asset: LoadedYuiAsset | null): void {
+    this.yui.setCustomAsset(asset);
+  }
+
+  getYuiModelName(): string {
+    return this.yui.getModelName();
+  }
+
+  hasCustomYuiModel(): boolean {
+    return this.yui.hasCustomAsset();
+  }
+
   triggerThemeWave(): void {
     const effStyle = this.getEffectiveStyle();
     this.themeWaveMat.uniforms.uPrimaryColor.value.set(effStyle.primaryHex);
@@ -436,9 +506,10 @@ export class HoloScene {
   }
 
   syncState(state: SceneState): void {
-    this.currentStyle = STYLE_PRESETS[state.styleId] ?? STYLE_PRESETS['bpad-glass'];
+    this.currentStyle = STYLE_PRESETS[state.styleId] ?? STYLE_PRESETS.sao;
     this.ultraBloomBoost = state.ultraBloom;
     this.selectedId = state.selectedWidgetId;
+    this.yuiEnabled = state.yuiEnabled;
     const effStyle = this.getEffectiveStyle();
 
     if (state.powered !== this.powered) {
@@ -447,9 +518,10 @@ export class HoloScene {
 
     const orbChanged = this.orbInitialized && state.orbMode !== this.orbMode;
     this.orbMode = state.orbMode;
+    const keepOrbFixed = this.orbMode || (this.currentStyle.id === 'sao' && this.layoutMode === 'table');
     if (!this.orbInitialized) {
       this.orbInitialized = true;
-      this.orbVisibility = this.orbMode ? 1.0 : 0.0;
+      this.orbVisibility = keepOrbFixed ? 1.0 : 0.0;
     } else if (orbChanged) {
       this.orbTransitionElapsed = 0;
       this.orbCore.triggerShockwave(this.orbMode ? 'converge' : 'diverge');
@@ -467,6 +539,7 @@ export class HoloScene {
     this.tetherLayer.scale.setScalar(this.tableScale);
     this.tetherMat.color.set(effStyle.primaryHex);
     this.orbCore.applyStyle(effStyle);
+    this.yui.applyStyle(effStyle);
 
     const eligible = getDeckEligibleWidgets(state.widgets);
     const activeDeckWidget =
@@ -500,6 +573,7 @@ export class HoloScene {
           handlesGroup: handles.group,
           handleDisposables: handles.disposables,
           handleMat: handles.mat,
+          handleGlowMat: handles.glowMat,
           openPos: new THREE.Vector3(w.position.x, w.position.y, w.position.z),
           openRotY: w.rotationY,
           openScale: w.scale,
@@ -518,7 +592,9 @@ export class HoloScene {
         this.slots.set(w.id, entry);
       } else {
         entry.inst.applyConfig(w, effStyle);
-        entry.handleMat.color.set(effStyle.secondaryHex);
+        const isHot = w.id === this.activeHandleWidgetId;
+        entry.handleMat.color.set(isHot ? effStyle.accentHex : effStyle.primaryHex);
+        entry.handleGlowMat.color.set(isHot ? effStyle.accentHex : effStyle.primaryHex);
         entry.isDeckHero = isDeckHero;
         entry.widgetType = w.type;
       }
@@ -544,7 +620,9 @@ export class HoloScene {
         entry.targetPos.set(w.position.x, w.position.y, w.position.z);
         entry.targetRotY = w.rotationY;
         entry.targetScale = w.scale;
-        entry.visibleTarget = w.visible;
+        // In Sword Art Online primary theme, the fixed central Orb replaces the Stark arc-core-main slot.
+        entry.visibleTarget =
+          this.currentStyle.id === 'sao' && w.id === 'arc-core-main' ? false : w.visible;
       }
 
       const isSelected = this.selectedId === w.id;
@@ -695,13 +773,25 @@ export class HoloScene {
     this.tableRoot.updateMatrixWorld(true);
     this.raycaster.setFromCamera(this.ndc, resolvePickCamera(camera));
 
-    // When orb mode is active, tapping the hovering singularity orb toggles the layout back open.
-    if (this.orbMode && this.orbVisibility > 0.2 && this.orbCore.group.visible) {
+    // Tapping Yui in either orb or table mode triggers a playful spin-hop twirl!
+    if (this.yuiEnabled && this.yui.group.visible) {
+      const yuiHits = this.raycaster.intersectObject(this.yui.hitMesh, false);
+      if (yuiHits.length > 0) {
+        return { widgetId: YUI_COMPANION_ID, isResizeHandle: false };
+      }
+    }
+
+    // When the central orb is visible (orbMode or fixed in SAO table mode), tapping it toggles orbMode.
+    if (
+      (this.orbMode || (this.currentStyle.id === 'sao' && this.layoutMode === 'table')) &&
+      this.orbVisibility > 0.2 &&
+      this.orbCore.group.visible
+    ) {
       const orbHits = this.raycaster.intersectObject(this.orbCore.hitMesh, false);
       if (orbHits.length > 0) {
         return { widgetId: ORB_WIDGET_ID, isResizeHandle: false };
       }
-      return null;
+      if (this.orbMode) return null;
     }
 
     // Check active corner resize handles first so thumb grabs on corners always resize cleanly.
@@ -776,6 +866,7 @@ export class HoloScene {
     dt: number,
     elapsedSec: number,
     partialTelemetry: Omit<TelemetrySnapshot, 'fps' | 'batteryPct' | 'drawCalls' | 'dpr'>,
+    activeCamera?: THREE.Camera,
   ): TelemetrySnapshot {
     if (dt > 0 && dt < 0.5) {
       this.fpsWindow.push(1 / dt);
@@ -806,8 +897,9 @@ export class HoloScene {
     this.orbTransitionElapsed += dt;
     this.lastElapsedSec = elapsedSec;
 
-    // Smoothly ramp singularity orb visibility.
-    const orbVisTarget = this.orbMode ? 1.0 : 0.0;
+    // Smoothly ramp central orb visibility (stays fixed ON in Sword Art Online table mode!).
+    const orbVisTarget =
+      this.orbMode || (this.currentStyle.id === 'sao' && this.layoutMode === 'table') ? 1.0 : 0.0;
     const orbVisRate = this.orbMode ? 3.8 : 3.4;
     if (this.orbVisibility < orbVisTarget) {
       this.orbVisibility = Math.min(orbVisTarget, this.orbVisibility + dt * orbVisRate);
@@ -965,6 +1057,7 @@ export class HoloScene {
     }
 
     this.orbCore.update(dt, elapsedSec, this.orbVisibility, this.reveal, effStyle);
+    this.yui.update(dt, elapsedSec, this.yuiEnabled, this.reveal, this.orbMode, effStyle, activeCamera);
     this.updateTethers();
     return telemetry;
   }
@@ -977,6 +1070,7 @@ export class HoloScene {
     }
     this.slots.clear();
     this.orbCore.dispose();
+    this.yui.dispose();
     this.handOccluder.dispose();
     this.tetherGeo.dispose();
     this.tetherMat.dispose();
