@@ -1,11 +1,10 @@
 import * as THREE from 'three';
-import { SnapAudioDetector } from '../core/snapAudio';
 import { haptic, soundFx } from '../core/soundFx';
 import { stepWidgetScale, type HoloStore } from '../core/store';
 import type { SyncTransport } from '../core/sync';
 import { STYLE_PRESETS } from '../render/styles';
-import { HoloScene } from '../render/holoScene';
-import type { HandFrameState } from '../tracking/handGestures';
+import { HoloScene, ORB_WIDGET_ID, resolvePickCamera } from '../render/holoScene';
+import { estimateHandDepthM, type HandFrameState } from '../tracking/handGestures';
 import { HandOverlay } from '../tracking/handOverlay';
 import { HandTracker } from '../tracking/handTracker';
 import { isWebXrArSupported, WebXrHybridProvider } from '../tracking/webxrHybridProvider';
@@ -16,10 +15,15 @@ import {
   ICONS,
   renderControlCenter,
   syncUiTheme,
+  type CameraRotMode,
   type SettingsTab,
 } from './controlsHelper';
 
 type LockPhase = 'gate' | 'scanning' | 'ready' | 'locked';
+
+const HAND_IDLE_CLEAR_MS = 450;
+const HOVER_DEPTH_TOLERANCE_M = 0.14;
+const PINCH_DEPTH_TOLERANCE_M = 0.28;
 
 export function mountViewerMode(
   root: HTMLElement,
@@ -29,7 +33,7 @@ export function mountViewerMode(
   initialRoom?: string,
 ): ModeController {
   // All UI, HandOverlay, and touch handlers stay inside #viewer-overlay so WebXR dom-overlay receives 100% of events.
-  // No native <dialog> or popover APIs are used inside active AR.
+  // Hand tracking runs directly on the SAME rear WebXR AR camera (camera-access) — zero getUserMedia prompt, zero front cam.
   root.innerHTML = `
     <div class="viewport-stage ar-stage" id="viewer-stage">
       <canvas class="webgl-canvas" id="viewer-canvas"></canvas>
@@ -47,10 +51,7 @@ export function mountViewerMode(
             <button class="hud-pill" id="btn-viewer-orb" title="Collapse or expand Orb">
               ${ICONS.orb}<span class="pill-label-hide-sm">Orb</span>
             </button>
-            <button class="hud-pill" id="btn-viewer-mic" title="Acoustic snap detector">
-              ${ICONS.mic}<span class="pill-label-hide-sm">Snap Mic</span>
-            </button>
-            <button class="hud-pill" id="btn-viewer-hands" title="Hand tracking">
+            <button class="hud-pill" id="btn-viewer-hands" title="Rear AR camera hand tracking">
               ${ICONS.hand}<span class="pill-label-hide-sm">Hands</span>
             </button>
             <button class="hud-pill" id="btn-viewer-relock" title="Re-anchor table" hidden>
@@ -71,29 +72,15 @@ export function mountViewerMode(
             <span class="mono ar-gate-tag">WEBXR · ARCORE</span>
             <h2 class="ar-gate-title">Launch AR Table</h2>
             <p class="ar-gate-desc" id="ar-gate-desc">
-              Lock the hologram to any flat surface with direct touch, Orb collapse, and native Snap Mic control.
+              Lock the hologram to any surface with rear-camera hand tracking, real 3D hand occlusion, and finger-snap Orb control.
             </p>
             <button class="lock-cta" id="btn-start-ar">
               <span class="lock-cta-inner">
                 <span class="lock-cta-main" id="btn-start-ar-label">Start AR</span>
-                <span class="lock-cta-sub" id="btn-start-ar-sub">Tap to open AR camera</span>
+                <span class="lock-cta-sub" id="btn-start-ar-sub">Tap to open rear AR camera</span>
               </span>
             </button>
             <button class="hud-btn small" id="btn-gate-sim" hidden>Open Workbench</button>
-          </div>
-        </div>
-
-        <div class="ar-info-banner hud-interactive" id="viewer-cam-banner" hidden>
-          <div class="ar-info-head">
-            <span>Camera Locked by ARCore</span>
-            <button class="hand-pip-close" id="btn-cam-banner-close" aria-label="Dismiss">${ICONS.close}</button>
-          </div>
-          <div class="ar-info-body">
-            WebXR <strong>immersive-ar</strong> holds exclusive access to the camera hardware. Use <strong>Snap Mic</strong> right inside AR to collapse/expand the Orb, or exit AR to test <strong>Hand Cam</strong>.
-          </div>
-          <div class="btn-grid-2">
-            <button class="hud-btn small primary" id="btn-banner-mic">${ICONS.mic}<span>Snap Mic</span></button>
-            <button class="hud-btn small" id="btn-banner-handcam">${ICONS.hand}<span>Exit for Hand Cam</span></button>
           </div>
         </div>
 
@@ -112,17 +99,6 @@ export function mountViewerMode(
         </div>
 
         <div class="viewer-toast" id="viewer-toast" hidden></div>
-
-        <div class="hand-pip-card hud-interactive" id="viewer-hand-pip" hidden>
-          <video class="hand-pip-video" id="viewer-hand-video" autoplay playsinline muted></video>
-          <div class="hand-pip-bar">
-            <span class="hand-pip-status">
-              <span class="status-dot locked" id="viewer-hand-dot"></span>
-              <span id="viewer-hand-status">HAND CAM</span>
-            </span>
-            <button class="hand-pip-close" id="btn-viewer-pip-close" aria-label="Close hand camera">${ICONS.close}</button>
-          </div>
-        </div>
 
         <div class="viewer-bottom-slot">
           <button class="lock-cta hud-interactive" id="btn-viewer-lock" hidden>
@@ -150,11 +126,6 @@ export function mountViewerMode(
   const canvasEl = root.querySelector<HTMLCanvasElement>('#viewer-canvas')!;
   const overlayEl = root.querySelector<HTMLDivElement>('#viewer-overlay')!;
   const handCanvasEl = root.querySelector<HTMLCanvasElement>('#viewer-hand-canvas')!;
-  const handPipEl = root.querySelector<HTMLDivElement>('#viewer-hand-pip')!;
-  const handVideoEl = root.querySelector<HTMLVideoElement>('#viewer-hand-video')!;
-  const handDotEl = root.querySelector<HTMLSpanElement>('#viewer-hand-dot')!;
-  const handStatusEl = root.querySelector<HTMLSpanElement>('#viewer-hand-status')!;
-  const camBannerEl = root.querySelector<HTMLDivElement>('#viewer-cam-banner')!;
   const statusDot = root.querySelector<HTMLSpanElement>('#viewer-dot')!;
   const statusTxt = root.querySelector<HTMLSpanElement>('#viewer-status')!;
   const arGateEl = root.querySelector<HTMLDivElement>('#viewer-ar-gate')!;
@@ -174,7 +145,6 @@ export function mountViewerMode(
   const selScale = root.querySelector<HTMLSpanElement>('#sel-scale')!;
   const dockEl = root.querySelector<HTMLDivElement>('#viewer-dock')!;
   const orbBtn = root.querySelector<HTMLButtonElement>('#btn-viewer-orb')!;
-  const micBtn = root.querySelector<HTMLButtonElement>('#btn-viewer-mic')!;
   const handsBtn = root.querySelector<HTMLButtonElement>('#btn-viewer-hands')!;
   const relockBtn = root.querySelector<HTMLButtonElement>('#btn-viewer-relock')!;
   const menuBtn = root.querySelector<HTMLButtonElement>('#btn-viewer-menu')!;
@@ -220,10 +190,26 @@ export function mountViewerMode(
   let lastStyleId = initState.styleId;
   let lastOrbMode = initState.orbMode;
   let toastTimer: ReturnType<typeof setTimeout> | null = null;
-  let handsStarting = false;
-  let micStarting = false;
-  let handsStatusText = 'Hand Cam (outside AR)';
-  let pendingHandCamAfterExit = false;
+
+  // Rear AR camera hand tracking state (zero getUserMedia inside WebXR!).
+  let handsEnabled = false;
+  let handsLoading = false;
+  let handModelReady = false;
+  let handsStatusText = 'Rear AR camera (zero prompt)';
+  let camRotMode: CameraRotMode = 'auto';
+  let lastHandFrameMs = 0;
+  let lastHandDepthM: number | null = null;
+  let lastDiagUpdateMs = 0;
+  let lastHoveredWidgetId: string | null = null;
+  let lastTwoHandRatio = 1;
+
+  // Direct hand pinch-drag / corner-resize state inside #view AR.
+  let handGrabWidgetId: string | null = null;
+  let handDragMode: 'none' | 'move' | 'corner' = 'none';
+  let handDragY = 0.14;
+  let handOffsetX = 0;
+  let handOffsetZ = 0;
+  let handResizeRefRadius = 60;
 
   // Multi-touch interaction state (tap pop, body drag, corner drag ±25%, two-finger pinch ±25%).
   const activePointers = new Map<number, { x: number; y: number }>();
@@ -251,163 +237,16 @@ export function mountViewerMode(
     }, ms);
   };
 
-  const snapDetector = new SnapAudioDetector(() => {
-    if (disposed) return;
-    soundFx.play('snap');
-    haptic(18);
-    store.toggleOrbMode();
-    showToast(store.getState().orbMode ? 'Snap → Orb collapsed' : 'Snap → Table expanded', 1400);
-  });
-
-  const handleHandFrame = (frame: HandFrameState) => {
-    if (disposed) return;
-    const stNow = store.getState();
-    const style = STYLE_PRESETS[stNow.styleId] ?? STYLE_PRESETS['bpad-glass'];
-    handOverlay.render(frame, {
-      primary: style.primaryHex,
-      secondary: style.secondaryHex,
-      accent: style.accentHex,
-    });
-    for (const ev of frame.events) {
-      if (ev.type === 'snap') {
-        soundFx.play('snap');
-        haptic(18);
-        store.toggleOrbMode();
-        showToast(store.getState().orbMode ? 'Hand Snap → Orb' : 'Hand Snap → Expand', 1400);
-      }
-    }
-  };
-
-  const handTracker = new HandTracker({
-    videoEl: handVideoEl,
-    mirror: true,
-    onFrame: handleHandFrame,
-    onStatus(status, detail) {
-      if (disposed) return;
-      if (status === 'loading') {
-        handsStatusText = 'Loading MediaPipe…';
-        handStatusEl.textContent = 'LOADING…';
-        handDotEl.className = 'status-dot fallback';
-      } else if (status === 'active') {
-        handsStatusText = 'Live 21-landmark Hand Cam';
-        handStatusEl.textContent = 'HANDS LIVE';
-        handDotEl.className = 'status-dot locked';
-      } else if (status === 'error' || status === 'unavailable') {
-        handsStatusText = detail || 'Unavailable';
-        handStatusEl.textContent = 'UNAVAILABLE';
-        handDotEl.className = 'status-dot searching';
-      } else {
-        handsStatusText = sessionActive ? 'ARCore holds camera' : 'Hand Cam (outside AR)';
-        handStatusEl.textContent = 'HAND CAM';
-        handDotEl.className = 'status-dot';
-      }
-      syncQuickPills();
-      if (dockOpen && activeTab === 'system') renderDock();
-    },
-  });
-
-  const syncQuickPills = () => {
-    const st = store.getState();
-    const handsOn = handTracker.isActive();
-    const micOn = snapDetector.isActive();
-    orbBtn.classList.toggle('active-warn', !!st.orbMode);
-    orbBtn.setAttribute('aria-pressed', String(!!st.orbMode));
-    micBtn.classList.toggle('active-ok', micOn || micStarting);
-    micBtn.setAttribute('aria-pressed', String(micOn));
-    handsBtn.classList.toggle('active', handsOn || handsStarting);
-    handsBtn.setAttribute('aria-pressed', String(handsOn));
-    menuBtn.classList.toggle('active', dockOpen);
-    menuBtn.setAttribute('aria-expanded', String(dockOpen));
-    handPipEl.hidden = !handsOn && !handsStarting;
-  };
-
-  const stopHands = () => {
-    handTracker.stop();
-    handOverlay.clear();
-    handsStarting = false;
-    syncQuickPills();
-    if (dockOpen && activeTab === 'system') renderDock();
-  };
-
-  const toggleHands = async () => {
-    if (handsStarting) return;
-    if (handTracker.isActive()) {
-      stopHands();
-      showToast('Hand Cam stopped', 1100);
-      return;
-    }
-
-    handsStarting = true;
-    handPipEl.hidden = false;
-    handStatusEl.textContent = 'STARTING…';
-    handDotEl.className = 'status-dot fallback';
-
-    const handleHandsFailure = (detail: string) => {
-      const reason = detail || 'Unavailable';
-      stopHands();
-      if (sessionActive) {
-        // Android Camera2/HAL gives WebXR immersive-ar exclusive hardware lock on the camera.
-        camBannerEl.hidden = false;
-        handsStatusText = 'ARCore holds camera lock';
-        if (dockOpen && activeTab === 'system') renderDock();
-        showToast('ARCore holds camera — use Snap Mic or Exit AR', 2600);
-      } else {
-        handsStatusText = reason;
-        if (dockOpen && activeTab === 'system') renderDock();
-        showToast(`Hand Cam unavailable: ${reason}`, 2600);
-      }
-    };
-
-    try {
-      await handTracker.start();
-      if (disposed || !handsStarting) {
-        if (disposed) stopHands();
-        return;
-      }
-      if (!handTracker.isActive()) {
-        handleHandsFailure(handsStatusText);
-        return;
-      }
-      handsStarting = false;
-      camBannerEl.hidden = true;
-      syncQuickPills();
-      showToast('Hand Cam active · Snap toggles Orb', 1800);
-    } catch (err) {
-      if (disposed || !handsStarting) return;
-      const msg = err instanceof Error ? err.message : 'Camera access denied';
-      handleHandsFailure(msg);
-    }
-  };
-
-  const toggleMic = async () => {
-    if (micStarting) return;
-    if (snapDetector.isActive()) {
-      snapDetector.stop();
-      syncQuickPills();
-      showToast('Snap Mic muted', 1100);
-      if (dockOpen && activeTab === 'system') renderDock();
-      return;
-    }
-    micStarting = true;
-    try {
-      await snapDetector.start();
-      if (disposed || !micStarting) {
-        snapDetector.stop();
-        return;
-      }
-      micStarting = false;
-      camBannerEl.hidden = true;
-      syncQuickPills();
-      haptic(12);
-      showToast('Snap Mic live · Snap fingers to toggle Orb', 2000);
-      if (dockOpen && activeTab === 'system') renderDock();
-    } catch (err) {
-      if (disposed || !micStarting) return;
-      micStarting = false;
-      syncQuickPills();
-      const msg = err instanceof Error ? err.message : 'Mic access denied';
-      showToast(`Snap Mic failed: ${msg}`, 2400);
-    }
+  const getHandDiagText = (): string => {
+    const camLabel = !sessionActive
+      ? 'Rear AR Cam (Standby)'
+      : xrProvider?.hasCameraAccess()
+        ? 'Rear AR Cam'
+        : 'No camera-access';
+    const hz = handsEnabled && handModelReady ? `${Math.round(handTracker.getFps())} Hz` : '0 Hz';
+    const occ = handsEnabled && handModelReady ? 'Occlusion ON' : 'Occlusion OFF';
+    const depth = lastHandDepthM !== null ? `${lastHandDepthM.toFixed(2)}m` : '—';
+    return `${camLabel} · ${hz} · ${occ} · ${depth}`;
   };
 
   const applyScaleStep = (widgetId: string, dir: 1 | -1) => {
@@ -423,6 +262,291 @@ export function mountViewerMode(
     soundFx.play('tick');
     haptic(10);
     showToast(`${w.label}: ${next.toFixed(2)}× (${dir > 0 ? '+25%' : '−25%'})`, 1200);
+  };
+
+  const clearHandState = () => {
+    holoScene.clearHandOcclusion();
+    handOverlay.clear();
+    lastHandDepthM = null;
+    lastHoveredWidgetId = null;
+    handGrabWidgetId = null;
+    handDragMode = 'none';
+    lastTwoHandRatio = 1;
+  };
+
+  const handleHandFrame = (frame: HandFrameState) => {
+    if (disposed || !handsEnabled) return;
+    const nowMs = performance.now();
+    const stNow = store.getState();
+    const style = STYLE_PRESETS[stNow.styleId] ?? STYLE_PRESETS['bpad-glass'];
+    const activeCam = getActiveCamera();
+    const eyeCam = resolvePickCamera(activeCam);
+    const projElements =
+      xrProvider?.getLatestViewProjection()?.elements ?? eyeCam.projectionMatrix.elements;
+    const vw = Math.max(1, window.innerWidth);
+    const vh = Math.max(1, window.innerHeight);
+
+    if (frame.landmarks.length === 0) {
+      clearHandState();
+      return;
+    }
+
+    lastHandFrameMs = nowMs;
+    const depthsM = frame.landmarks.map((hand) =>
+      estimateHandDepthM(hand, projElements, vw, vh),
+    );
+    lastHandDepthM = depthsM[0] ?? frame.cursor?.depthM ?? null;
+
+    // 1. Real 3D WebGL depth occlusion + Quest-style translucent Fresnel rim shell.
+    holoScene.updateHandOcclusion(frame.landmarks, depthsM, activeCam);
+
+    // 2. Meta Quest-style 2D holographic hand overlay (rear AR camera => mirror: false).
+    handOverlay.render(frame, {
+      primary: style.primaryHex,
+      secondary: style.secondaryHex,
+      accent: style.accentHex,
+    });
+
+    // 3. Smart depth-aware hover highlight when index tip approaches a widget.
+    if (userLocked && frame.cursor && !frame.cursor.pinching && !handGrabWidgetId) {
+      const hx = frame.cursor.x * vw;
+      const hy = frame.cursor.y * vh;
+      const hoverHit = holoScene.pickTargetAt(hx, hy, activeCam);
+      if (hoverHit && lastHandDepthM !== null) {
+        const wDepth = holoScene.getWidgetDepthM(hoverHit.widgetId, activeCam);
+        if (wDepth !== null && Math.abs(lastHandDepthM - wDepth) < HOVER_DEPTH_TOLERANCE_M) {
+          if (hoverHit.widgetId !== lastHoveredWidgetId) {
+            lastHoveredWidgetId = hoverHit.widgetId;
+            holoScene.triggerTapFeedback(hoverHit.widgetId);
+            haptic(6);
+          }
+        } else {
+          lastHoveredWidgetId = null;
+        }
+      } else {
+        lastHoveredWidgetId = null;
+      }
+    }
+
+    // 4. Direct hand gesture actions (snap works anytime; widget grab/scale when locked).
+    for (const ev of frame.events) {
+      const px = ev.x * vw;
+      const py = ev.y * vh;
+
+      if (ev.type === 'snap') {
+        soundFx.play('snap');
+        haptic(20);
+        store.toggleOrbMode();
+        showToast(store.getState().orbMode ? 'Snap → Orb collapsed' : 'Snap → Table expanded', 1400);
+        continue;
+      }
+
+      if (!userLocked) continue;
+
+      if (ev.type === 'two-hand-scale' && typeof ev.scaleRatio === 'number') {
+        const selId = store.getState().selectedWidgetId;
+        if (!selId || store.getState().orbMode) continue;
+        const stepRatio = ev.scaleRatio / Math.max(0.1, lastTwoHandRatio);
+        if (stepRatio >= 1.2) {
+          applyScaleStep(selId, 1);
+          lastTwoHandRatio = ev.scaleRatio;
+        } else if (stepRatio <= 0.82) {
+          applyScaleStep(selId, -1);
+          lastTwoHandRatio = ev.scaleRatio;
+        }
+        continue;
+      }
+
+      if (ev.type === 'pinch-start') {
+        lastTwoHandRatio = 1;
+        const hit = holoScene.pickTargetAt(px, py, activeCam);
+        if (!hit) continue;
+
+        if (store.getState().orbMode || hit.widgetId === ORB_WIDGET_ID) {
+          haptic(18);
+          store.toggleOrbMode();
+          showToast(store.getState().orbMode ? 'Orb collapsed' : 'Orb expanded', 1200);
+          continue;
+        }
+
+        const wDepth = holoScene.getWidgetDepthM(hit.widgetId, activeCam);
+        if (
+          lastHandDepthM !== null &&
+          wDepth !== null &&
+          Math.abs(lastHandDepthM - wDepth) > PINCH_DEPTH_TOLERANCE_M
+        ) {
+          continue;
+        }
+
+        const w = store.getState().widgets.find((item) => item.id === hit.widgetId);
+        if (!w) continue;
+
+        handGrabWidgetId = hit.widgetId;
+        store.selectWidget(hit.widgetId);
+        holoScene.triggerTapFeedback(hit.widgetId);
+        soundFx.play('tap');
+        haptic(14);
+        showToast(`Pinched: ${w.label}`, 1000);
+
+        if (hit.isResizeHandle) {
+          const center = holoScene.getWidgetScreenCenter(hit.widgetId, activeCam);
+          handResizeRefRadius = center
+            ? Math.max(22, Math.hypot(px - center.x, py - center.y))
+            : 60;
+          handDragMode = 'corner';
+        } else if (store.getState().layoutMode === 'table' && w.type !== 'radar-grid') {
+          const planeHit = holoScene.projectPointerToTableXZ(px, py, activeCam, w.position.y);
+          if (planeHit) {
+            handDragY = w.position.y;
+            handOffsetX = w.position.x - planeHit.x;
+            handOffsetZ = w.position.z - planeHit.z;
+            handDragMode = 'move';
+          }
+        }
+        continue;
+      }
+
+      if (ev.type === 'pinch-move' && handGrabWidgetId) {
+        if (handDragMode === 'corner') {
+          const center = holoScene.getWidgetScreenCenter(handGrabWidgetId, activeCam);
+          if (!center) continue;
+          const radius = Math.max(12, Math.hypot(px - center.x, py - center.y));
+          const ratio = radius / handResizeRefRadius;
+          if (ratio >= 1.2) {
+            applyScaleStep(handGrabWidgetId, 1);
+            handResizeRefRadius = radius;
+          } else if (ratio <= 0.82) {
+            applyScaleStep(handGrabWidgetId, -1);
+            handResizeRefRadius = radius;
+          }
+        } else if (handDragMode === 'move') {
+          const planeHit = holoScene.projectPointerToTableXZ(px, py, activeCam, handDragY);
+          if (!planeHit) continue;
+          const w = store.getState().widgets.find((item) => item.id === handGrabWidgetId);
+          if (!w) continue;
+          store.upsertWidget({
+            ...w,
+            position: {
+              x: Number(Math.max(-1.2, Math.min(1.2, planeHit.x + handOffsetX)).toFixed(3)),
+              y: w.position.y,
+              z: Number(Math.max(-1.2, Math.min(1.2, planeHit.z + handOffsetZ)).toFixed(3)),
+            },
+          });
+        }
+        continue;
+      }
+
+      if (ev.type === 'pinch-end') {
+        if (handGrabWidgetId) {
+          handGrabWidgetId = null;
+          handDragMode = 'none';
+          lastTwoHandRatio = 1;
+          updateSelectionBar();
+        }
+      }
+    }
+  };
+
+  // Pure rear-camera frame consumer: mirror MUST stay false (no front cam, no selfie flip).
+  const handTracker = new HandTracker({
+    mirror: false,
+    onFrame: handleHandFrame,
+    onStatus(status, detail) {
+      if (disposed) return;
+      if (status === 'loading') {
+        handsStatusText = 'Loading MediaPipe model…';
+      } else if (status === 'active') {
+        handsStatusText = 'Rear AR camera active';
+      } else if (status === 'error' || status === 'unavailable') {
+        handsStatusText = detail || 'Hand model unavailable';
+      } else {
+        handsStatusText = sessionActive ? 'Rear AR camera (zero prompt)' : 'Starts with AR session';
+      }
+      syncQuickPills();
+      if (dockOpen && activeTab === 'system') renderDock();
+    },
+  });
+
+  const syncQuickPills = () => {
+    const st = store.getState();
+    orbBtn.classList.toggle('active-warn', !!st.orbMode);
+    orbBtn.setAttribute('aria-pressed', String(!!st.orbMode));
+    handsBtn.classList.toggle('active', handsEnabled || handsLoading);
+    handsBtn.setAttribute('aria-pressed', String(handsEnabled));
+    menuBtn.classList.toggle('active', dockOpen);
+    menuBtn.setAttribute('aria-expanded', String(dockOpen));
+  };
+
+  const stopHands = () => {
+    handsEnabled = false;
+    handsLoading = false;
+    handModelReady = false;
+    handTracker.stop();
+    clearHandState();
+    syncQuickPills();
+    if (dockOpen && activeTab === 'system') renderDock();
+  };
+
+  const startRearHands = async (silentIfUnavailable = false) => {
+    if (handsLoading || (handsEnabled && handModelReady)) return;
+    if (!sessionActive || !xrProvider) {
+      showToast('Start AR first to track hands on the rear camera', 1800);
+      return;
+    }
+    if (!xrProvider.hasCameraAccess()) {
+      handsStatusText = 'No WebXR camera-access';
+      syncQuickPills();
+      if (!silentIfUnavailable) {
+        showToast("Browser doesn't expose WebXR camera-access — use touch or orb tap", 3000);
+      }
+      if (dockOpen && activeTab === 'system') renderDock();
+      return;
+    }
+
+    handsLoading = true;
+    handsEnabled = true;
+    handsStatusText = 'Loading MediaPipe model…';
+    syncQuickPills();
+    if (!silentIfUnavailable) showToast('Loading rear AR hand tracking…', 1600);
+
+    try {
+      const ok = await handTracker.loadModelOnly();
+      if (disposed || !handsLoading) {
+        if (disposed) stopHands();
+        return;
+      }
+      handsLoading = false;
+      if (!ok) {
+        const reason = handsStatusText;
+        stopHands();
+        handsStatusText = reason;
+        if (dockOpen && activeTab === 'system') renderDock();
+        showToast(`Hand tracking unavailable: ${reason}`, 2600);
+        return;
+      }
+      handModelReady = true;
+      handsStatusText = 'Rear AR camera active';
+      syncQuickPills();
+      if (dockOpen && activeTab === 'system') renderDock();
+      showToast('Rear AR Hands active · Pinch, Drag or Snap', 2000);
+    } catch (err) {
+      if (disposed || !handsLoading) return;
+      const msg = err instanceof Error ? err.message : 'Model load failed';
+      stopHands();
+      handsStatusText = msg;
+      if (dockOpen && activeTab === 'system') renderDock();
+      showToast(`Hand tracking failed: ${msg}`, 2600);
+    }
+  };
+
+  const toggleHands = async () => {
+    if (handsLoading) return;
+    if (handsEnabled) {
+      stopHands();
+      showToast('Hand Tracking paused', 1100);
+      return;
+    }
+    await startRearHands(false);
   };
 
   const updateSelectionBar = () => {
@@ -449,7 +573,7 @@ export function mountViewerMode(
     userLocked = false;
     readyNotified = false;
     lastPhase = 'gate';
-    camBannerEl.hidden = true;
+    stopHands();
     store.selectWidget(null);
     holoScene.setTableVisible(false);
     arGateEl.hidden = false;
@@ -460,14 +584,9 @@ export function mountViewerMode(
     statusTxt.textContent = 'AR READY';
     startArBtn.disabled = false;
     startArLabel.textContent = 'Start AR';
-    startArSub.textContent = 'Tap to open AR camera';
+    startArSub.textContent = 'Tap to open rear AR camera';
     updateSelectionBar();
     syncQuickPills();
-
-    if (pendingHandCamAfterExit) {
-      pendingHandCamAfterExit = false;
-      void toggleHands();
-    }
   };
 
   if (initialRoom) {
@@ -482,16 +601,13 @@ export function mountViewerMode(
       startArBtn.hidden = true;
       gateSimBtn.hidden = false;
       arGateDesc.textContent =
-        'WebXR ARCore requires Android Chrome over HTTPS. Use the Desktop Workbench for full 3D preview & Hand Tracking, or test Snap Mic & Hand Cam right here.';
+        'WebXR ARCore requires Android Chrome over HTTPS. Open the Desktop Workbench for full 3D preview & Hand Tracking.';
     }
   });
 
   const onVisibilityChange = () => {
     if (document.hidden) {
       stopHands();
-      micStarting = false;
-      snapDetector.stop();
-      syncQuickPills();
     }
   };
   document.addEventListener('visibilitychange', onVisibilityChange);
@@ -540,9 +656,10 @@ export function mountViewerMode(
       fps: liveFps,
       syncStatus: sync.getStatus(),
       handsSupported: true,
-      handsActive: handTracker.isActive(),
+      handsActive: handsEnabled,
       handsStatusText,
-      snapMicActive: snapDetector.isActive(),
+      arCamRotMode: camRotMode,
+      handDiagText: getHandDiagText(),
       pairSectionHtml,
       showWidgetList: false,
     });
@@ -562,8 +679,11 @@ export function mountViewerMode(
       onToggleHands() {
         void toggleHands();
       },
-      onToggleMic() {
-        void toggleMic();
+      onCamRotChange(mode) {
+        camRotMode = mode;
+        xrProvider?.setCameraRotationMode(mode);
+        showToast(`AR Cam rotation: ${mode === 'auto' ? 'Auto' : `${mode}°`}`, 1200);
+        renderDock();
       },
     });
 
@@ -585,11 +705,6 @@ export function mountViewerMode(
 
   const launchAr = async () => {
     if (sessionStarting || sessionActive) return;
-    if (handTracker.isActive()) {
-      stopHands();
-      showToast('Paused Hand Cam so ARCore can claim the camera', 1800);
-    }
-
     sessionStarting = true;
     startArBtn.disabled = true;
     startArLabel.textContent = 'Starting…';
@@ -604,10 +719,11 @@ export function mountViewerMode(
       onSessionEnd: () => {
         if (!disposed) {
           resetToGate();
-          if (!pendingHandCamAfterExit) showToast('AR session closed', 1500);
+          showToast('AR session closed', 1500);
         }
       },
     });
+    provider.setCameraRotationMode(camRotMode);
     xrProvider = provider;
 
     try {
@@ -625,7 +741,14 @@ export function mountViewerMode(
       statusDot.className = 'status-dot searching';
       statusTxt.textContent = 'SCANNING';
       lastPhase = 'scanning';
-      showToast('Move phone slowly over the table', 2200);
+
+      if (provider.hasCameraAccess()) {
+        void startRearHands(true);
+        showToast('Move phone over table · Rear AR Hands initializing', 2400);
+      } else {
+        handsStatusText = 'No WebXR camera-access';
+        showToast("Browser doesn't expose WebXR camera-access — use touch or orb tap", 3000);
+      }
     } catch (err) {
       if (disposed) return;
       const msg = err instanceof Error ? err.message : 'Unable to start AR';
@@ -646,35 +769,9 @@ export function mountViewerMode(
     store.toggleOrbMode();
   });
 
-  micBtn.addEventListener('click', () => {
-    soundFx.play('tick');
-    void toggleMic();
-  });
-
   handsBtn.addEventListener('click', () => {
     soundFx.play('tick');
     void toggleHands();
-  });
-
-  root.querySelector('#btn-viewer-pip-close')?.addEventListener('click', () => {
-    soundFx.play('tick');
-    stopHands();
-  });
-
-  root.querySelector('#btn-cam-banner-close')?.addEventListener('click', () => {
-    camBannerEl.hidden = true;
-  });
-
-  root.querySelector('#btn-banner-mic')?.addEventListener('click', () => {
-    soundFx.play('tick');
-    void toggleMic();
-  });
-
-  root.querySelector('#btn-banner-handcam')?.addEventListener('click', () => {
-    soundFx.play('tick');
-    camBannerEl.hidden = true;
-    pendingHandCamAfterExit = true;
-    xrProvider?.stop();
   });
 
   lockBtn.addEventListener('click', () => {
@@ -687,7 +784,7 @@ export function mountViewerMode(
     holoScene.triggerLockPulse();
     soundFx.play('lock');
     haptic(24);
-    showToast('Locked · Tap widgets, drag corners, or snap Orb', 2200);
+    showToast('Locked · Pinch widgets, drag, or snap Orb', 2200);
   });
 
   relockBtn.addEventListener('click', () => {
@@ -773,7 +870,7 @@ export function mountViewerMode(
       return;
     }
 
-    if (store.getState().orbMode || hit.widgetId === '__orb-core__') {
+    if (store.getState().orbMode || hit.widgetId === ORB_WIDGET_ID) {
       haptic(18);
       store.toggleOrbMode();
       return;
@@ -913,13 +1010,19 @@ export function mountViewerMode(
     }
     if (st.orbMode !== lastOrbMode) {
       lastOrbMode = st.orbMode;
+      if (st.orbMode) {
+        handGrabWidgetId = null;
+        handDragMode = 'none';
+        dragMode = 'none';
+        activeWidgetId = null;
+      }
       soundFx.play(st.orbMode ? 'converge' : 'diverge');
       haptic(st.orbMode ? 20 : 14);
     }
     holoScene.syncState(st);
     updateSelectionBar();
     syncQuickPills();
-    if (dockOpen && dragMode === 'none' && !isInteractingWithInput()) {
+    if (dockOpen && dragMode === 'none' && !handGrabWidgetId && !isInteractingWithInput()) {
       renderDock();
     }
   });
@@ -986,6 +1089,25 @@ export function mountViewerMode(
           }
         }
 
+        // Feed downscaled rear AR camera texture to MediaPipe HandTracker (no getUserMedia!).
+        if (handsEnabled && handModelReady) {
+          const camCanvas = xrProvider.sampleCameraCanvas(nowMs, 66);
+          if (camCanvas) {
+            handTracker.processFrame(camCanvas, nowMs);
+          }
+          if (lastHandFrameMs > 0 && performance.now() - lastHandFrameMs > HAND_IDLE_CLEAR_MS) {
+            clearHandState();
+            lastHandFrameMs = 0;
+          }
+        }
+
+        // Live lightweight diagnostics update inside System tab without thrashing DOM.
+        if (dockOpen && activeTab === 'system' && nowMs - lastDiagUpdateMs > 260) {
+          lastDiagUpdateMs = nowMs;
+          const diagEl = dockEl.querySelector<HTMLElement>('#cc-hand-diag');
+          if (diagEl) diagEl.textContent = getHandDiagText();
+        }
+
         const telemetry = holoScene.update(dt, elapsedSec, {
           trackingState: tracking.state,
           visibleTags: 0,
@@ -1009,9 +1131,8 @@ export function mountViewerMode(
       document.removeEventListener('visibilitychange', onVisibilityChange);
       unsubStore();
       unsubReanchor();
-      handTracker.stop();
+      stopHands();
       handOverlay.dispose();
-      snapDetector.stop();
       xrProvider?.stop();
       holoScene.dispose();
       renderer.dispose();
