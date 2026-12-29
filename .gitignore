@@ -12,11 +12,6 @@ dist
 dist-ssr
 *.local
 
-# Local large VRoid / Mixamo character binaries (keep outside git history)
-public/models/*.vrm
-public/models/*.fbx
-public/models/*.bin
-
 # Editor directories and files
 .vscode/*
 !.vscode/extensions.json
