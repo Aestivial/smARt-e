@@ -2,6 +2,8 @@ import * as THREE from 'three';
 import type { TrackingState } from '../core/types';
 import { computeWorldAnchorMatrix } from './poseMath';
 import type { TrackingFrame, TrackingProvider } from './trackerInterface';
+import { WebXrCameraSampler } from './webxrCameraSampler';
+import type { CameraRotMode } from './webxrCameraSampler';
 
 export async function isWebXrArSupported(): Promise<boolean> {
   if (typeof navigator === 'undefined' || !('xr' in navigator) || !navigator.xr) return false;
@@ -47,9 +49,14 @@ export class WebXrHybridProvider implements TrackingProvider {
   private reticleDisposables: Array<{ dispose: () => void }> = [];
 
   private tmpCamWorld = new THREE.Matrix4();
+  private tmpCamPos = new THREE.Vector3();
   private tmpPos = new THREE.Vector3();
   private tmpQuat = new THREE.Quaternion();
   private tmpScale = new THREE.Vector3();
+  private latestViewProj = new THREE.Matrix4();
+  private hasViewProj = false;
+  private cameraSampler: WebXrCameraSampler;
+  private cameraAccessGranted = false;
   private onEndBound: () => void;
 
   constructor(opts: WebXrProviderOptions) {
@@ -57,6 +64,7 @@ export class WebXrHybridProvider implements TrackingProvider {
     this.scene = opts.scene;
     this.overlayRoot = opts.overlayRoot;
     this.onSessionEnd = opts.onSessionEnd;
+    this.cameraSampler = new WebXrCameraSampler(opts.renderer);
     this.onEndBound = () => {
       this.cleanupSessionRefs();
       this.onSessionEnd?.();
@@ -107,10 +115,12 @@ export class WebXrHybridProvider implements TrackingProvider {
     try {
       const session = await navigator.xr.requestSession('immersive-ar', {
         requiredFeatures: ['local', 'hit-test'],
-        optionalFeatures: ['dom-overlay'],
+        optionalFeatures: ['dom-overlay', 'camera-access'],
         domOverlay: { root: this.overlayRoot },
       });
       this.session = session;
+      const enabled = (session as XRSession & { enabledFeatures?: string[] }).enabledFeatures;
+      this.cameraAccessGranted = Array.isArray(enabled) ? enabled.includes('camera-access') : false;
 
       // Match Three.js WebXRManager reference space strictly to our hit-test 'local' space.
       this.renderer.xr.enabled = true;
@@ -133,6 +143,44 @@ export class WebXrHybridProvider implements TrackingProvider {
 
   setCurrentXRFrame(frame: XRFrame | undefined): void {
     this.latestFrame = frame ?? null;
+    if (!frame || !this.refSpace) return;
+
+    const viewerPose = frame.getViewerPose(this.refSpace);
+    if (!viewerPose || viewerPose.views.length === 0) return;
+
+    const primaryView = viewerPose.views[0];
+    // Store pure projection matrix so elements[0]/[5] stay valid NDC focal scales at any head angle.
+    this.latestViewProj.fromArray(primaryView.projectionMatrix);
+    this.hasViewProj = true;
+
+    if (!this.cameraAccessGranted) {
+      for (let i = 0; i < viewerPose.views.length; i++) {
+        if ((viewerPose.views[i] as XRView & { camera?: unknown }).camera) {
+          this.cameraAccessGranted = true;
+          break;
+        }
+      }
+    }
+  }
+
+  hasCameraAccess(): boolean {
+    return this.cameraAccessGranted;
+  }
+
+  /** Returns the primary XR view projection matrix (elements[0]/[5] = NDC focal scales) or null. */
+  getLatestViewProjection(): THREE.Matrix4 | null {
+    return this.hasViewProj ? this.latestViewProj : null;
+  }
+
+  setCameraRotationMode(mode: CameraRotMode): void {
+    this.cameraSampler.setRotationMode(mode);
+  }
+
+  sampleCameraCanvas(nowMs: number, minIntervalMs = 66): HTMLCanvasElement | null {
+    if (!this.session || !this.latestFrame || !this.refSpace || !this.cameraAccessGranted) {
+      return null;
+    }
+    return this.cameraSampler.sample(this.session, this.latestFrame, this.refSpace, nowMs, minIntervalMs);
   }
 
   isReadyToLock(): boolean {
@@ -202,7 +250,7 @@ export class WebXrHybridProvider implements TrackingProvider {
     }
 
     this.anchorMatrix.decompose(this.tmpPos, this.tmpQuat, this.tmpScale);
-    const camPos = new THREE.Vector3().setFromMatrixPosition(this.tmpCamWorld);
+    this.tmpCamPos.setFromMatrixPosition(this.tmpCamWorld);
 
     return {
       tableMatrix: this.anchorMatrix,
@@ -210,7 +258,7 @@ export class WebXrHybridProvider implements TrackingProvider {
       state: this.locked ? 'WORLD_EXPANDED' : this.hasReticleHit ? 'ANCHOR_LOCKED' : 'SEARCHING_ANCHOR',
       visibleTags: 0,
       confidence: this.locked ? 0.96 : this.hasReticleHit ? 0.85 : 0,
-      cameraDistanceM: camPos.distanceTo(this.tmpPos),
+      cameraDistanceM: this.tmpCamPos.distanceTo(this.tmpPos),
     };
   }
 
@@ -222,6 +270,8 @@ export class WebXrHybridProvider implements TrackingProvider {
     this.hitTestSource = null;
     this.refSpace = null;
     this.latestFrame = null;
+    this.hasViewProj = false;
+    this.cameraAccessGranted = false;
     this.reticleGroup.visible = false;
     this.renderer.xr.enabled = false;
   }
@@ -229,6 +279,7 @@ export class WebXrHybridProvider implements TrackingProvider {
   stop(): void {
     const active = this.session;
     this.cleanupSessionRefs();
+    this.cameraSampler.dispose();
     if (active) {
       active.end().catch(() => undefined);
     }

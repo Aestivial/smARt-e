@@ -1,4 +1,3 @@
-import { getHandConnections } from './handGestures';
 import type { HandFrameState, HandPoint } from './handGestures';
 
 export interface HandOverlayTheme {
@@ -17,14 +16,40 @@ interface Shockwave {
   kind: 'snap' | 'pinch';
 }
 
-const TIP_INDICES = new Set([4, 8, 12]);
-const MINOR_TIPS = new Set([16, 20]);
+const MAX_DPR = 2;
 const THUMB_TIP = 4;
 const INDEX_TIP = 8;
 const MIDDLE_TIP = 12;
 
-const MAX_DPR = 2;
-const HAND_CONNECTIONS = getHandConnections();
+const PALM_HULL_INDICES = [0, 1, 5, 9, 13, 17] as const;
+
+// Each finger bone carries proximal & distal radius ratios relative to screen palm length.
+const FINGER_CAPSULES: ReadonlyArray<readonly [number, number, number, number]> = [
+  // Thumb
+  [1, 2, 0.125, 0.105],
+  [2, 3, 0.102, 0.088],
+  [3, 4, 0.085, 0.072],
+  // Index
+  [5, 6, 0.095, 0.082],
+  [6, 7, 0.080, 0.070],
+  [7, 8, 0.068, 0.058],
+  // Middle
+  [9, 10, 0.098, 0.084],
+  [10, 11, 0.082, 0.072],
+  [11, 12, 0.070, 0.058],
+  // Ring
+  [13, 14, 0.092, 0.078],
+  [14, 15, 0.076, 0.066],
+  [15, 16, 0.065, 0.055],
+  // Pinky
+  [17, 18, 0.082, 0.070],
+  [18, 19, 0.068, 0.058],
+  [19, 20, 0.057, 0.048],
+];
+
+const KNUCKLE_INDICES = [0, 1, 2, 5, 6, 7, 9, 10, 11, 13, 14, 15, 17, 18, 19] as const;
+const ACTION_TIPS = [THUMB_TIP, INDEX_TIP, MIDDLE_TIP] as const;
+const MINOR_TIPS = [16, 20] as const;
 
 function withAlpha(color: string, alpha: number): string {
   const a = Math.max(0, Math.min(1, alpha));
@@ -66,9 +91,43 @@ function mapY(normY: number, height: number): number {
   return normY * height;
 }
 
+/** Traces a smooth tapered capsule connecting (ax,ay) radius rA to (bx,by) radius rB. */
+function traceTaperedCapsule(
+  ctx: CanvasRenderingContext2D,
+  ax: number,
+  ay: number,
+  rA: number,
+  bx: number,
+  by: number,
+  rB: number,
+): void {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const dist = Math.hypot(dx, dy);
+  if (dist < 0.5) {
+    ctx.beginPath();
+    ctx.arc(ax, ay, Math.max(rA, rB), 0, Math.PI * 2);
+    return;
+  }
+
+  const baseAngle = Math.atan2(dy, dx);
+  const sinSpread = Math.max(-0.98, Math.min(0.98, (rA - rB) / dist));
+  const spread = Math.asin(sinSpread);
+
+  const aStart = baseAngle + Math.PI * 0.5 - spread;
+  const aEnd = baseAngle - Math.PI * 0.5 + spread;
+
+  ctx.beginPath();
+  ctx.arc(ax, ay, rA, aStart, aEnd, false);
+  ctx.arc(bx, by, rB, aEnd, aStart, false);
+  ctx.closePath();
+}
+
 /**
- * Razor-sharp Canvas2D wireframe overlay for 21-landmark hand tracking.
- * Uses crisp hairline passes (zero heavy shadowBlur smudge) and DPR capped at 2.
+ * Meta Quest-style volumetric translucent holographic hand shell overlay.
+ * Renders filled translucent palm hulls, tapered rounded finger capsules,
+ * luminous knuckle/tip pips, magnetic pinch energy beam/orb, snap-charge arcs,
+ * and expanding snap shockwaves (DPR capped at 2, zero heavy shadowBlur smudge).
  */
 export class HandOverlay {
   private readonly canvas: HTMLCanvasElement;
@@ -112,7 +171,6 @@ export class HandOverlay {
     if (this.disposed || !this.ctx) return;
     const ctx = this.ctx;
 
-    // Auto-size cleanly if consumer never invoked resize() after mount.
     if (this.width <= 0 || this.height <= 0) {
       const rect = this.canvas.getBoundingClientRect();
       if (rect.width > 0 && rect.height > 0) {
@@ -126,15 +184,14 @@ export class HandOverlay {
     const w = this.width;
     const h = this.height;
 
-    // Queue transient shockwaves from discrete events.
     for (const ev of state.events) {
       if (ev.type === 'snap') {
         this.shockwaves.push({
           x: mapX(ev.x, w, mirror),
           y: mapY(ev.y, h),
           startedAtMs: nowMs,
-          durationMs: 560,
-          maxRadius: Math.min(w, h) * 0.14 + 36,
+          durationMs: 620,
+          maxRadius: Math.min(w, h) * 0.16 + 44,
           color: 'accent',
           kind: 'snap',
         });
@@ -143,8 +200,8 @@ export class HandOverlay {
           x: mapX(ev.x, w, mirror),
           y: mapY(ev.y, h),
           startedAtMs: nowMs,
-          durationMs: 280,
-          maxRadius: 34,
+          durationMs: 300,
+          maxRadius: 36,
           color: 'primary',
           kind: 'pinch',
         });
@@ -158,18 +215,18 @@ export class HandOverlay {
     ctx.lineJoin = 'round';
 
     const singleHandCursor = state.landmarks.length === 1 ? state.cursor : null;
+    const snapArmed = Boolean(state.snapArmed);
+    const snapCharge = Math.max(0, Math.min(1, state.snapCharge ?? (snapArmed ? 0.65 : 0)));
 
-    // 1) Draw each hand's translucent wireframe skeleton, nodes, tips, and pinch charge arc.
     for (let handIdx = 0; handIdx < state.landmarks.length; handIdx++) {
       const hand = state.landmarks[handIdx];
       if (!hand || hand.length < 21) continue;
-      const estimatedStrength = this.estimatePinchStrength(hand);
-      const handStrength = singleHandCursor ? singleHandCursor.pinchStrength : estimatedStrength;
+      const handStrength = singleHandCursor ? singleHandCursor.pinchStrength : this.estimatePinchStrength(hand);
       const handPinching = singleHandCursor ? singleHandCursor.pinching : this.estimateIsPinching(hand);
-      this.drawHand(ctx, hand, w, h, mirror, theme, handStrength, handPinching, nowMs);
+      const handSnapCharge = this.estimateSnapCharge(hand, snapArmed, snapCharge, state.landmarks.length === 1);
+      this.drawVolumetricHand(ctx, hand, w, h, mirror, theme, handStrength, handPinching, handSnapCharge, nowMs);
     }
 
-    // 2) Draw two-hand scale bridge if active.
     const scaleEvent = state.events.find((e) => e.type === 'two-hand-scale');
     if (scaleEvent && state.landmarks.length >= 2) {
       const hA = state.landmarks[0];
@@ -179,16 +236,13 @@ export class HandOverlay {
       }
     }
 
-    // 3) Draw primary cursor crosshair reticle.
     if (state.cursor) {
       const cx = mapX(state.cursor.x, w, mirror);
       const cy = mapY(state.cursor.y, h);
-      this.drawCursor(ctx, cx, cy, state.cursor.pinching, state.cursor.pinchStrength, theme, nowMs);
+      this.drawCursor(ctx, cx, cy, state.cursor.pinching, state.cursor.pinchStrength, state.cursor.depthM, theme, nowMs);
     }
 
-    // 4) Draw expanding snap / pinch-start shockwave rings.
     this.drawShockwaves(ctx, nowMs, theme);
-
     ctx.restore();
   }
 
@@ -220,7 +274,18 @@ export class HandOverlay {
     return ratio < 0.40;
   }
 
-  private drawHand(
+  private estimateSnapCharge(hand: HandPoint[], frameArmed: boolean, frameCharge: number, isSingleHand: boolean): number {
+    if (isSingleHand && frameArmed) return frameCharge;
+    const palm = Math.hypot(hand[0].x - hand[9].x, hand[0].y - hand[9].y);
+    if (palm < 1e-4) return 0;
+    const m2t = Math.hypot(hand[MIDDLE_TIP].x - hand[THUMB_TIP].x, hand[MIDDLE_TIP].y - hand[THUMB_TIP].y) / palm;
+    if (m2t < 0.48) {
+      return Math.max(0.35, Math.min(1, (0.48 - m2t) / (0.48 - 0.12)));
+    }
+    return frameArmed ? frameCharge : 0;
+  }
+
+  private drawVolumetricHand(
     ctx: CanvasRenderingContext2D,
     hand: HandPoint[],
     w: number,
@@ -229,110 +294,236 @@ export class HandOverlay {
     theme: HandOverlayTheme,
     pinchStrength: number,
     isPinching: boolean,
+    snapCharge: number,
     nowMs: number,
   ): void {
-    // Pass 1: subtle translucent under-stroke for crisp contrast over busy camera feeds.
+    const wristX = mapX(hand[0].x, w, mirror);
+    const wristY = mapY(hand[0].y, h);
+    const mcp9X = mapX(hand[9].x, w, mirror);
+    const mcp9Y = mapY(hand[9].y, h);
+    const palmPx = Math.max(24, Math.hypot(mcp9X - wristX, mcp9Y - wristY));
+    const shellColor = isPinching ? theme.accent : theme.primary;
+
+    // 1) Translucent sculpted palm hull with radial glass gradient + soft rim stroke.
+    const palmCenterX = (wristX + mcp9X + mapX(hand[5].x, w, mirror) + mapX(hand[13].x, w, mirror)) * 0.25;
+    const palmCenterY = (wristY + mcp9Y + mapY(hand[5].y, h) + mapY(hand[13].y, h)) * 0.25;
+
     ctx.beginPath();
-    for (const [a, b] of HAND_CONNECTIONS) {
-      const pa = hand[a];
-      const pb = hand[b];
-      ctx.moveTo(mapX(pa.x, w, mirror), mapY(pa.y, h));
-      ctx.lineTo(mapX(pb.x, w, mirror), mapY(pb.y, h));
-    }
-    ctx.strokeStyle = withAlpha(theme.primary, 0.14);
-    ctx.lineWidth = 3.5;
-    ctx.stroke();
-
-    // Pass 2: razor-sharp wireframe bones.
-    ctx.beginPath();
-    for (const [a, b] of HAND_CONNECTIONS) {
-      const pa = hand[a];
-      const pb = hand[b];
-      ctx.moveTo(mapX(pa.x, w, mirror), mapY(pa.y, h));
-      ctx.lineTo(mapX(pb.x, w, mirror), mapY(pb.y, h));
-    }
-    ctx.strokeStyle = withAlpha(theme.primary, 0.62);
-    ctx.lineWidth = 1.15;
-    ctx.stroke();
-
-    // Highlighted thumb-index tether line while approaching pinch.
-    const thumb = hand[THUMB_TIP];
-    const index = hand[INDEX_TIP];
-    const tx = mapX(thumb.x, w, mirror);
-    const ty = mapY(thumb.y, h);
-    const ix = mapX(index.x, w, mirror);
-    const iy = mapY(index.y, h);
-
-    if (pinchStrength > 0.12) {
-      ctx.save();
-      if (!isPinching) {
-        ctx.setLineDash([3, 3]);
-      }
-      ctx.beginPath();
-      ctx.moveTo(tx, ty);
-      ctx.lineTo(ix, iy);
-      ctx.strokeStyle = withAlpha(isPinching ? theme.accent : theme.secondary, 0.35 + pinchStrength * 0.55);
-      ctx.lineWidth = isPinching ? 1.5 : 1.0;
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    // Joint nodes.
-    for (let i = 0; i < 21; i++) {
-      const p = hand[i];
+    for (let i = 0; i < PALM_HULL_INDICES.length; i++) {
+      const p = hand[PALM_HULL_INDICES[i]];
       const px = mapX(p.x, w, mirror);
       const py = mapY(p.y, h);
+      if (i === 0) ctx.moveTo(px, py);
+      else ctx.lineTo(px, py);
+    }
+    ctx.closePath();
 
-      if (TIP_INDICES.has(i)) {
-        const isActionTip = i === THUMB_TIP || i === INDEX_TIP;
-        const ringColor = isPinching && isActionTip ? theme.accent : i === MIDDLE_TIP ? theme.secondary : theme.primary;
-        const ringR = isActionTip ? 6.5 : 5.5;
+    const palmGrad = ctx.createRadialGradient(
+      palmCenterX,
+      palmCenterY,
+      palmPx * 0.08,
+      palmCenterX,
+      palmCenterY,
+      palmPx * 0.92,
+    );
+    palmGrad.addColorStop(0, withAlpha(theme.primary, 0.06));
+    palmGrad.addColorStop(0.68, withAlpha(shellColor, 0.14));
+    palmGrad.addColorStop(1, withAlpha(shellColor, 0.28));
+    ctx.fillStyle = palmGrad;
+    ctx.fill();
 
-        // Crisp outer targeting ring.
-        ctx.beginPath();
-        ctx.arc(px, py, ringR, 0, Math.PI * 2);
-        ctx.strokeStyle = withAlpha(ringColor, 0.85);
-        ctx.lineWidth = 1.15;
-        ctx.stroke();
+    // Soft outer rim glow line + crisp inner specular outline.
+    ctx.strokeStyle = withAlpha(shellColor, 0.22);
+    ctx.lineWidth = Math.max(3, palmPx * 0.048);
+    ctx.stroke();
+    ctx.strokeStyle = withAlpha(shellColor, 0.62);
+    ctx.lineWidth = 1.25;
+    ctx.stroke();
 
-        // Sharp core dot.
-        ctx.beginPath();
-        ctx.arc(px, py, 2.0, 0, Math.PI * 2);
-        ctx.fillStyle = withAlpha(ringColor, 0.95);
-        ctx.fill();
-      } else if (MINOR_TIPS.has(i)) {
-        ctx.beginPath();
-        ctx.arc(px, py, 3.0, 0, Math.PI * 2);
-        ctx.strokeStyle = withAlpha(theme.primary, 0.5);
-        ctx.lineWidth = 0.9;
-        ctx.stroke();
-      } else {
-        ctx.beginPath();
-        ctx.arc(px, py, 1.9, 0, Math.PI * 2);
-        ctx.fillStyle = withAlpha(theme.primary, 0.72);
-        ctx.fill();
-      }
+    // Subtle palm arch ridge (5-9-13-17) to give 3D volume.
+    ctx.beginPath();
+    ctx.moveTo(mapX(hand[5].x, w, mirror), mapY(hand[5].y, h));
+    ctx.lineTo(mcp9X, mcp9Y);
+    ctx.lineTo(mapX(hand[13].x, w, mirror), mapY(hand[13].y, h));
+    ctx.lineTo(mapX(hand[17].x, w, mirror), mapY(hand[17].y, h));
+    ctx.strokeStyle = withAlpha(theme.primary, 0.28);
+    ctx.lineWidth = 1.0;
+    ctx.stroke();
+
+    // 2) Tapered rounded capsule finger tubes (volumetric glass shell, not skinny sticks).
+    for (let i = 0; i < FINGER_CAPSULES.length; i++) {
+      const [a, b, raRatio, rbRatio] = FINGER_CAPSULES[i];
+      const ax = mapX(hand[a].x, w, mirror);
+      const ay = mapY(hand[a].y, h);
+      const bx = mapX(hand[b].x, w, mirror);
+      const by = mapY(hand[b].y, h);
+      const rA = Math.max(2.6, palmPx * raRatio);
+      const rB = Math.max(2.2, palmPx * rbRatio);
+
+      const isActionFinger = b === THUMB_TIP || b === INDEX_TIP || a === 2 || a === 3 || a === 6 || a === 7;
+      const boneColor = isPinching && isActionFinger ? theme.accent : theme.primary;
+
+      traceTaperedCapsule(ctx, ax, ay, rA, bx, by, rB);
+      ctx.fillStyle = withAlpha(boneColor, isActionFinger ? 0.16 : 0.12);
+      ctx.fill();
+      ctx.strokeStyle = withAlpha(boneColor, isActionFinger ? 0.66 : 0.48);
+      ctx.lineWidth = 1.05;
+      ctx.stroke();
+
+      // Thin central highlight filament evoking refracted holographic glass.
+      ctx.beginPath();
+      ctx.moveTo(ax, ay);
+      ctx.lineTo(bx, by);
+      ctx.strokeStyle = withAlpha('#ffffff', isActionFinger ? 0.2 : 0.11);
+      ctx.lineWidth = 0.85;
+      ctx.stroke();
     }
 
-    // Animated radial pinch-charge ring around the index tip.
-    if (pinchStrength > 0.04) {
-      const baseR = 13 + (1 - pinchStrength) * 4;
-      const startAngle = -Math.PI * 0.5 + (isPinching ? (nowMs * 0.002) % (Math.PI * 2) : 0);
-      const sweep = Math.PI * 2 * pinchStrength;
-
-      // Track hairline.
+    // 3) Luminous knuckle pips.
+    for (let i = 0; i < KNUCKLE_INDICES.length; i++) {
+      const idx = KNUCKLE_INDICES[i];
+      const px = mapX(hand[idx].x, w, mirror);
+      const py = mapY(hand[idx].y, h);
       ctx.beginPath();
-      ctx.arc(ix, iy, baseR, 0, Math.PI * 2);
-      ctx.strokeStyle = withAlpha(theme.primary, 0.16);
+      ctx.arc(px, py, Math.max(2.2, palmPx * 0.036), 0, Math.PI * 2);
+      ctx.fillStyle = withAlpha(theme.primary, 0.28);
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(px, py, 1.8, 0, Math.PI * 2);
+      ctx.fillStyle = withAlpha('#ffffff', 0.68);
+      ctx.fill();
+    }
+
+    // Minor fingertips (ring & pinky).
+    for (let i = 0; i < MINOR_TIPS.length; i++) {
+      const p = hand[MINOR_TIPS[i]];
+      const px = mapX(p.x, w, mirror);
+      const py = mapY(p.y, h);
+      ctx.beginPath();
+      ctx.arc(px, py, 3.6, 0, Math.PI * 2);
+      ctx.strokeStyle = withAlpha(theme.primary, 0.56);
       ctx.lineWidth = 1.0;
       ctx.stroke();
-
-      // Active charge arc.
       ctx.beginPath();
-      ctx.arc(ix, iy, baseR, startAngle, startAngle + sweep);
-      ctx.strokeStyle = withAlpha(isPinching ? theme.accent : theme.primary, 0.65 + pinchStrength * 0.35);
-      ctx.lineWidth = isPinching ? 2.0 : 1.5;
+      ctx.arc(px, py, 1.6, 0, Math.PI * 2);
+      ctx.fillStyle = withAlpha(theme.primary, 0.88);
+      ctx.fill();
+    }
+
+    // 4) Action fingertips (thumb 4, index 8, middle 12) with radiant halos & double rings.
+    const tx = mapX(hand[THUMB_TIP].x, w, mirror);
+    const ty = mapY(hand[THUMB_TIP].y, h);
+    const ix = mapX(hand[INDEX_TIP].x, w, mirror);
+    const iy = mapY(hand[INDEX_TIP].y, h);
+    const mx = mapX(hand[MIDDLE_TIP].x, w, mirror);
+    const my = mapY(hand[MIDDLE_TIP].y, h);
+
+    for (let i = 0; i < ACTION_TIPS.length; i++) {
+      const idx = ACTION_TIPS[i];
+      const px = idx === THUMB_TIP ? tx : idx === INDEX_TIP ? ix : mx;
+      const py = idx === THUMB_TIP ? ty : idx === INDEX_TIP ? iy : my;
+      const tipColor =
+        idx === MIDDLE_TIP && snapCharge > 0.1
+          ? theme.secondary
+          : isPinching && (idx === THUMB_TIP || idx === INDEX_TIP)
+            ? theme.accent
+            : idx === MIDDLE_TIP
+              ? theme.secondary
+              : theme.primary;
+      const haloR = idx === MIDDLE_TIP ? 9.5 + snapCharge * 4 : 10.5 + pinchStrength * 3;
+      const grad = ctx.createRadialGradient(px, py, 1, px, py, haloR);
+      grad.addColorStop(0, withAlpha(tipColor, 0.62));
+      grad.addColorStop(1, withAlpha(tipColor, 0));
+      ctx.beginPath();
+      ctx.arc(px, py, haloR, 0, Math.PI * 2);
+      ctx.fillStyle = grad;
+      ctx.fill();
+
+      ctx.beginPath();
+      ctx.arc(px, py, idx === MIDDLE_TIP ? 5.6 : 6.4, 0, Math.PI * 2);
+      ctx.strokeStyle = withAlpha(tipColor, 0.9);
+      ctx.lineWidth = 1.25;
       ctx.stroke();
+
+      ctx.beginPath();
+      ctx.arc(px, py, 2.2, 0, Math.PI * 2);
+      ctx.fillStyle = withAlpha('#ffffff', 0.92);
+      ctx.fill();
+    }
+
+    // 5) Magnetic thumb-index pinch beam condensing into a glowing energy orb as strength -> 1.
+    if (pinchStrength > 0.08) {
+      const midX = (tx + ix) * 0.5;
+      const midY = (ty + iy) * 0.5;
+      const dx = ix - tx;
+      const dy = iy - ty;
+      const dist = Math.hypot(dx, dy);
+      const normX = dist > 1 ? -dy / dist : 0;
+      const normY = dist > 1 ? dx / dist : 0;
+      const bend = (1 - pinchStrength) * 8;
+
+      // Soft outer energy beam.
+      ctx.beginPath();
+      ctx.moveTo(tx, ty);
+      ctx.quadraticCurveTo(midX + normX * bend, midY + normY * bend, ix, iy);
+      ctx.strokeStyle = withAlpha(isPinching ? theme.accent : theme.primary, 0.24 + pinchStrength * 0.4);
+      ctx.lineWidth = 2.5 + pinchStrength * 5.0;
+      ctx.stroke();
+
+      // Razor core filament.
+      ctx.beginPath();
+      ctx.moveTo(tx, ty);
+      ctx.quadraticCurveTo(midX - normX * bend * 0.6, midY - normY * bend * 0.6, ix, iy);
+      ctx.strokeStyle = withAlpha(isPinching ? '#ffffff' : theme.accent, 0.42 + pinchStrength * 0.52);
+      ctx.lineWidth = 1.0 + pinchStrength * 1.4;
+      ctx.stroke();
+
+      // Magnetic midpoint energy orb thickening as pinch engages.
+      const orbR = 3.5 + pinchStrength * 10 + (isPinching ? Math.sin(nowMs * 0.015) * 1.4 : 0);
+      const orbGrad = ctx.createRadialGradient(midX, midY, 0.5, midX, midY, orbR * 1.5);
+      orbGrad.addColorStop(0, withAlpha('#ffffff', 0.35 + pinchStrength * 0.6));
+      orbGrad.addColorStop(0.45, withAlpha(isPinching ? theme.accent : theme.primary, 0.3 + pinchStrength * 0.55));
+      orbGrad.addColorStop(1, withAlpha(isPinching ? theme.accent : theme.primary, 0));
+      ctx.beginPath();
+      ctx.arc(midX, midY, orbR * 1.5, 0, Math.PI * 2);
+      ctx.fillStyle = orbGrad;
+      ctx.fill();
+
+      // Radial pinch charge ring around index tip.
+      const ringR = 13 + (1 - pinchStrength) * 4;
+      const startAngle = -Math.PI * 0.5 + (isPinching ? (nowMs * 0.0024) % (Math.PI * 2) : 0);
+      ctx.beginPath();
+      ctx.arc(ix, iy, ringR, startAngle, startAngle + Math.PI * 2 * pinchStrength);
+      ctx.strokeStyle = withAlpha(isPinching ? theme.accent : theme.primary, 0.72 + pinchStrength * 0.28);
+      ctx.lineWidth = isPinching ? 2.1 : 1.5;
+      ctx.stroke();
+    }
+
+    // 6) Thumb-middle snap-charge arc while snap gesture is armed.
+    if (snapCharge > 0.06) {
+      const midX = (tx + mx) * 0.5;
+      const midY = (ty + my) * 0.5;
+      const arcR = Math.max(12, Math.hypot(mx - tx, my - ty) * 0.5 + 8);
+      const pulse = 0.7 + 0.3 * Math.sin(nowMs * 0.02);
+
+      // Outer snap energy ring around thumb-middle contact zone.
+      ctx.beginPath();
+      ctx.arc(midX, midY, arcR, -Math.PI * 0.5, -Math.PI * 0.5 + Math.PI * 2 * snapCharge);
+      ctx.strokeStyle = withAlpha(theme.accent, snapCharge * 0.9 * pulse);
+      ctx.lineWidth = 2.0;
+      ctx.stroke();
+
+      // Curved inner bridge connecting thumb 4 -> middle 12.
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.beginPath();
+      ctx.moveTo(tx, ty);
+      ctx.lineTo(mx, my);
+      ctx.strokeStyle = withAlpha(theme.secondary, 0.55 + snapCharge * 0.4);
+      ctx.lineWidth = 1.6;
+      ctx.stroke();
+      ctx.restore();
     }
   }
 
@@ -358,8 +549,8 @@ export class HandOverlay {
     ctx.beginPath();
     ctx.moveTo(ax, ay);
     ctx.lineTo(bx, by);
-    ctx.strokeStyle = withAlpha(theme.accent, 0.72);
-    ctx.lineWidth = 1.25;
+    ctx.strokeStyle = withAlpha(theme.accent, 0.78);
+    ctx.lineWidth = 1.4;
     ctx.stroke();
     ctx.restore();
 
@@ -371,7 +562,7 @@ export class HandOverlay {
     const boxW = textW + padX * 2;
     const boxH = 18;
     ctx.fillStyle = 'rgba(8, 12, 20, 0.82)';
-    ctx.strokeStyle = withAlpha(theme.accent, 0.7);
+    ctx.strokeStyle = withAlpha(theme.accent, 0.74);
     ctx.lineWidth = 1;
     ctx.beginPath();
     ctx.rect(mx - boxW * 0.5, my - boxH * 0.5, boxW, boxH);
@@ -391,12 +582,13 @@ export class HandOverlay {
     y: number,
     pinching: boolean,
     pinchStrength: number,
+    depthM: number | undefined,
     theme: HandOverlayTheme,
     nowMs: number,
   ): void {
     const color = pinching ? theme.accent : theme.primary;
-    const r = pinching ? 8 : 10 - pinchStrength * 1.5;
-    const tickGap = r + 3;
+    const r = pinching ? 8.5 : 10 - pinchStrength * 1.5;
+    const tickGap = r + 3.5;
     const tickLen = pinching ? 5.5 : 4;
     const rot = pinching ? Math.PI * 0.25 : 0;
 
@@ -404,14 +596,12 @@ export class HandOverlay {
     ctx.translate(x, y);
     ctx.rotate(rot);
 
-    // Outer razor circle.
     ctx.beginPath();
     ctx.arc(0, 0, r, 0, Math.PI * 2);
     ctx.strokeStyle = withAlpha(color, pinching ? 0.92 : 0.65);
-    ctx.lineWidth = pinching ? 1.5 : 1.1;
+    ctx.lineWidth = pinching ? 1.6 : 1.1;
     ctx.stroke();
 
-    // 4 detached crosshair hairlines.
     ctx.beginPath();
     ctx.moveTo(-tickGap - tickLen, 0);
     ctx.lineTo(-tickGap, 0);
@@ -425,9 +615,8 @@ export class HandOverlay {
     ctx.lineWidth = 1.25;
     ctx.stroke();
 
-    // Precision center pip.
     if (pinching) {
-      const pulse = 2.4 + Math.sin(nowMs * 0.014) * 0.4;
+      const pulse = 2.5 + Math.sin(nowMs * 0.014) * 0.45;
       ctx.beginPath();
       ctx.arc(0, 0, pulse, 0, Math.PI * 2);
       ctx.fillStyle = withAlpha(theme.accent, 0.95);
@@ -440,6 +629,20 @@ export class HandOverlay {
     }
 
     ctx.restore();
+
+    // Subtle tabular depth micro-chip beside cursor when WebXR depth is known.
+    if (depthM !== undefined && Number.isFinite(depthM)) {
+      ctx.save();
+      ctx.font = '600 10px "JetBrains Mono", ui-monospace, monospace';
+      const label = `${depthM.toFixed(2)}m`;
+      const lx = x + r + 11;
+      const ly = y - r - 6;
+      ctx.fillStyle = withAlpha(color, 0.86);
+      ctx.textAlign = 'left';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, lx, ly);
+      ctx.restore();
+    }
   }
 
   private drawShockwaves(ctx: CanvasRenderingContext2D, nowMs: number, theme: HandOverlayTheme): void {
@@ -456,35 +659,37 @@ export class HandOverlay {
       const eased = easeOutCubic(t);
       const alpha = (1 - t) * (1 - t);
       const baseColor = sw.color === 'accent' ? theme.accent : theme.primary;
-      const radius = 8 + eased * sw.maxRadius;
+      const radius = 10 + eased * sw.maxRadius;
 
       // Primary sharp expanding ring.
       ctx.beginPath();
       ctx.arc(sw.x, sw.y, radius, 0, Math.PI * 2);
-      ctx.strokeStyle = withAlpha(baseColor, alpha * 0.92);
-      ctx.lineWidth = Math.max(0.8, 2.2 * (1 - t));
+      ctx.strokeStyle = withAlpha(baseColor, alpha * 0.95);
+      ctx.lineWidth = Math.max(0.8, 2.5 * (1 - t));
       ctx.stroke();
 
       if (sw.kind === 'snap') {
-        // Delicate secondary trailing echo ring.
-        const innerR = Math.max(4, radius * 0.72);
+        // Echo ring trailing behind primary shockwave.
+        const innerR = Math.max(5, radius * 0.68);
         ctx.beginPath();
         ctx.arc(sw.x, sw.y, innerR, 0, Math.PI * 2);
-        ctx.strokeStyle = withAlpha(theme.secondary, alpha * 0.5);
-        ctx.lineWidth = 1.0;
+        ctx.strokeStyle = withAlpha(theme.secondary, alpha * 0.56);
+        ctx.lineWidth = 1.15;
         ctx.stroke();
 
-        // Crisp radial cross flash fading out rapidly during first 35% of wave.
-        if (t < 0.35) {
-          const crossAlpha = (1 - t / 0.35) * 0.85;
-          const arm = 10 + eased * 18;
+        // Crisp 8-ray burst flash during initial expansion.
+        if (t < 0.42) {
+          const rayAlpha = (1 - t / 0.42) * 0.88;
+          const rIn = 8 + eased * 10;
+          const rOut = rIn + 14 + (1 - t) * 10;
           ctx.beginPath();
-          ctx.moveTo(sw.x - arm, sw.y);
-          ctx.lineTo(sw.x + arm, sw.y);
-          ctx.moveTo(sw.x, sw.y - arm);
-          ctx.lineTo(sw.x, sw.y + arm);
-          ctx.strokeStyle = withAlpha(baseColor, crossAlpha);
-          ctx.lineWidth = 1.25;
+          for (let k = 0; k < 8; k++) {
+            const ang = (k * Math.PI) / 4;
+            ctx.moveTo(sw.x + Math.cos(ang) * rIn, sw.y + Math.sin(ang) * rIn);
+            ctx.lineTo(sw.x + Math.cos(ang) * rOut, sw.y + Math.sin(ang) * rOut);
+          }
+          ctx.strokeStyle = withAlpha(baseColor, rayAlpha);
+          ctx.lineWidth = 1.3;
           ctx.stroke();
         }
       }
